@@ -10,9 +10,8 @@ Supports two execution modes and built-in progressive GSM8K grading (zero PyTorc
      Anthropic `/v1/messages`, or optional `lm-eval` (`--lm-eval --tasks <list>`).
 
 Progressive GSM8K bring-up ladder (`--dataset <gsm8k.jsonl>`):
-  - Fast smoke:    `--limit 20`   (minutes; catches template/norm/RoPE/MoE bugs)
-  - Medium check:  `--limit 200`  (statistical confidence before full run)
-  - Full dataset:  `--limit 0`    (e.g., all 1,319 GSM8K test items)
+  - Fast iteration:   `--limit 200`  (rapid debug loop catching template/norm/RoPE/MoE bugs)
+  - Full acceptance:  `--limit 0`    (full test set, e.g. 1,319 items, vs published HF/vLLM/SGLang reference score)
 """
 
 from __future__ import annotations
@@ -653,7 +652,12 @@ def main() -> None:
     ap.add_argument("--prompts-jsonl", type=Path, default=None, help="Raw input prompts JSONL file")
     ap.add_argument("--out-jsonl", type=Path, default=None, help="Output generations JSONL file")
     ap.add_argument("--out", type=Path, default=Path("results/eval.json"), help="Summary JSON output path")
-    ap.add_argument("--limit", type=int, default=0, help="Evaluate first N items (0 = full dataset; e.g. 20, 200, 0)")
+    ap.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Evaluate first N items (0 = full dataset; e.g. 200 for fast iteration, 0 for full acceptance)",
+    )
     ap.add_argument(
         "--prompt-template",
         default=DEFAULT_GSM8K_TEMPLATE,

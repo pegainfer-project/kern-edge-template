@@ -35,7 +35,7 @@ Conventions for agents working in a `kern-edge-<model>` repository.
 1. **Static & lint gate (pure CPU)**: `.venv/bin/python scripts/check.py --strict-lint`.
 2. **Level 0 (Operator)**: `tests/unit/` covering both CPU `cpu_cabi` `.so` (96-byte `KernCpuCtx`) and GPU `.cubin` against pure FP32/FP64 NumPy math + `compute-sanitizer --tool memcheck` & `synccheck` (0 errors).
 3. **Level 1 (Invariants)**: `tests/invariants/test_invariants.py` (`kern-edge test invariants --json`, exit code `0`, 0 failed, 0 skipped).
-4. **Level 2 (Progressive GSM8K Acceptance)**: `tests/e2e/run_eval.py --mode batch --dataset <gsm8k.jsonl> --chat --resume` run progressively at `--limit 20` (fast smoke) -> `--limit 200` (medium check) -> `--limit 0` (full dataset), plus optional live server check (`--mode server`).
+4. **Level 2 (GSM8K Acceptance)**: `tests/e2e/run_eval.py --mode batch --dataset <gsm8k.jsonl> --chat --resume` at `--limit 200` (fast iteration) then `--limit 0` (full dataset sign-off against published HF/vLLM/SGLang reference scores), plus optional live server check (`--mode server`).
 5. **Two-Tier Optimization**:
    - **Tier A (Macro Topology)**: Compare offload topologies (UVA vs DMA, KV placement, speculative width, RAM budget) with `kern-edge test logits` and `kern-edge bench --compare <cand> --abba-rounds 2`.
    - **Tier B (Micro Kernels)**: Tune hot GPU/CPU ops ranked by `scripts/emit_op_specs.py` (4-engine `op_specs.json`) using `kern-edge test span` and `kern-edge bench --compare`.
