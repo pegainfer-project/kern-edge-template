@@ -40,7 +40,7 @@ workload = "workloads/serve.toml"
 guard = "workloads/guard.toml"
 
 [profiles.block0]
-description = "4-layer single-block bringup slice for fast oracle alignment"
+description = "4-layer single-block bringup slice for fast manifest and invariant verification"
 num_layers = 4
 dim = 1024
 topology = "uva"
