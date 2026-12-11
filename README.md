@@ -10,10 +10,10 @@ runs end-to-end on any supported GPU + CPU host with zero external model weights
 ## Environment Setup (One-Time Per Model Repo)
 
 Create a local `.venv` with `uv` once after instantiating a new `kern-edge-<model>` repository.
-All Python dependencies are declared in `pyproject.toml` (`numpy`, `safetensors`, `pytest`,
-`jsonschema`, `pyyaml`) — zero PyTorch, zero `transformers`, and zero mandatory `lm-eval`. Once
-installed, no additional Python packages are needed for `kern-edge-bringup`, `system-roofline`,
-or `kern-edge-optimize`.
+All Python dependencies are declared in `pyproject.toml` (`numpy`, `ml-dtypes`, `safetensors`,
+`pyarrow`, `pytest`, `jsonschema`, `pyyaml`) — zero PyTorch, zero `transformers`, and zero
+mandatory `lm-eval`. Once installed, no additional Python packages are needed for
+`kern-edge-bringup`, `system-roofline`, or `kern-edge-optimize`.
 
 ```bash
 uv venv -p 3.12
@@ -50,7 +50,7 @@ flock /tmp/kern-edge-gpu0.lock kern-edge run --program decode --steps 5 --dump-t
 
 ## Repository Layout
 
-- `pyproject.toml` — One-time Python environment dependencies (`numpy`, `safetensors`, `pytest`, `jsonschema`, `pyyaml`) shared by all repo scripts, tests, and skills.
+- `pyproject.toml` — One-time Python environment dependencies (`numpy`, `ml-dtypes`, `safetensors`, `pyarrow`, `pytest`, `jsonschema`, `pyyaml`) shared by all repo scripts, tests, and skills.
 - `model.toml` — Model identity, checkpoint reference, supported GPU/CPU targets, and manifest profiles (`default`, `block0`, `uva`, `dma`, `spec_decode`).
 - `precision.toml` — Weight, quantization, activation, KV-cache, recurrent-state, and compute accumulation precision policy.
 - `kernels.toml` — Dual-target AOT build manifest (`[cuda_kernels.*]` and `[cpu_kernels.*]`), per-ISA flags, forbidden SASS/ISA guards, and SHA-256 pins.
@@ -68,5 +68,5 @@ flock /tmp/kern-edge-gpu0.lock kern-edge run --program decode --steps 5 --dump-t
 1. Create `.venv` once (`uv venv -p 3.12 && uv pip install -r pyproject.toml`) and update `model.toml`, `precision.toml`, and `kernels.toml` for your model architecture.
 2. Implement or extract GPU `.cu` and CPU `.c`/`.cpp` kernels under `kernels/cuda/` and `kernels/cpu/`, verifying each op in L0 (`tests/unit/`) against pure FP32/FP64 NumPy math.
 3. Replace the starter graph in `scripts/gen.py` with your `edge-1` manifest profiles (`block0` 4-layer bring-up slice first, then full-layer `uva`/`dma`/`spec_decode`).
-4. Pass pure-CPU `scripts/check.py --strict-lint`, L1 `tests/invariants/test_invariants.py`, and L2 GSM8K validation (`tests/e2e/run_eval.py --mode batch --dataset <gsm8k.jsonl> --chat --resume` with `--limit 200` for fast iteration and `--limit 0` for full acceptance against published HF/vLLM/SGLang reference scores), debugging any mismatch with `kern-edge dump --after <label>:<buf>` and L0 tests.
+4. Pass pure-CPU `scripts/check.py --strict-lint`, L1 `tests/invariants/test_invariants.py`, and L2 GSM8K validation (`tests/e2e/run_eval.py --mode batch --dataset <gsm8k_dir_or_file> --chat --resume` with `--limit 200` for fast iteration and `--limit 0` for full acceptance against published HF/vLLM/SGLang reference scores; accepts `.parquet`, `.jsonl`, or HF dataset directories directly), debugging any mismatch with `kern-edge dump --after <label>:<buf>` and L0 tests.
 5. Freeze the SHA-256 baseline anchor (`kern-edge test logits record`), then optimize across Tier A (macro topology) and Tier B (micro kernels) using `scripts/emit_op_specs.py`, `kern-edge test span`, `kern-edge test logits`, and `kern-edge bench --compare --abba-rounds 2`.

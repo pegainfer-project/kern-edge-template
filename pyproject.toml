@@ -9,7 +9,9 @@ description = "Template repository for kern-edge model packages"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",
+    "ml-dtypes>=0.5",
     "safetensors>=0.4",
+    "pyarrow>=18.0",
     "pytest>=8.0",
     "jsonschema>=4.19",
     "pyyaml>=6.0",

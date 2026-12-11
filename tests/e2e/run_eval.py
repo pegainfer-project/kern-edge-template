@@ -218,22 +218,62 @@ def numbers_equal(pred: str | None, gold: str | None) -> bool:
     return abs(p_val - g_val) <= Decimal("1e-6")
 
 
+def resolve_dataset_files(dataset_path: Path) -> list[Path]:
+    """Resolve a dataset file (`.jsonl`/`.parquet`) or HF dataset directory to ordered shard files."""
+    if dataset_path.is_file():
+        return [dataset_path]
+    if not dataset_path.is_dir():
+        raise SystemExit(f"Dataset path not found: {dataset_path}")
+
+    for base in (dataset_path / "main", dataset_path):
+        if not base.is_dir():
+            continue
+        for pattern in ("test-*.parquet", "*.parquet", "test*.jsonl", "*.jsonl"):
+            found = sorted(p for p in base.glob(pattern) if p.is_file())
+            if found:
+                return found
+
+    raise SystemExit(
+        f"No `.parquet` or `.jsonl` dataset files found under directory: {dataset_path}"
+    )
+
+
+def iter_dataset_rows(files: list[Path]) -> list[tuple[str, dict[str, Any]]]:
+    """Read raw rows from `.jsonl` or `.parquet` shard files."""
+    rows: list[tuple[str, dict[str, Any]]] = []
+    for path in files:
+        if path.suffix.lower() == ".parquet":
+            try:
+                import pyarrow.parquet as pq
+            except ModuleNotFoundError as exc:
+                raise SystemExit(
+                    f"Reading Parquet dataset `{path}` requires `pyarrow` "
+                    "(run `uv sync --python 3.12` or `uv pip install -r pyproject.toml`)."
+                ) from exc
+            table = pq.read_table(path)
+            for idx, obj in enumerate(table.to_pylist()):
+                rows.append((f"{path}:{idx + 1}", obj))
+        else:
+            for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+                line = line.strip()
+                if not line:
+                    continue
+                rows.append((f"{path}:{idx + 1}", json.loads(line)))
+    return rows
+
+
 def load_gsm8k_dataset(
     dataset_path: Path,
     limit: int,
     template: str,
     raw_question: bool,
 ) -> list[dict[str, Any]]:
-    """Load GSM8K JSONL records (`question`+`answer` or `prompt`+`answer`/`gold`)."""
-    if not dataset_path.is_file():
-        raise SystemExit(f"Dataset JSONL not found: {dataset_path}")
+    """Load GSM8K records from `.jsonl`, `.parquet`, or a HF dataset directory."""
+    files = resolve_dataset_files(dataset_path)
+    raw_rows = iter_dataset_rows(files)
 
     items: list[dict[str, Any]] = []
-    for idx, line in enumerate(dataset_path.read_text(encoding="utf-8").splitlines()):
-        line = line.strip()
-        if not line:
-            continue
-        obj = json.loads(line)
+    for loc, obj in raw_rows:
         rec_id = obj.get("id", len(items))
 
         if "prompt" in obj and obj["prompt"] is not None:
@@ -242,7 +282,7 @@ def load_gsm8k_dataset(
             q_text = str(obj["question"]).strip()
             prompt_text = q_text if raw_question else template.format(question=q_text)
         else:
-            raise SystemExit(f"{dataset_path}:{idx + 1}: record must contain `question` or `prompt`")
+            raise SystemExit(f"{loc}: record must contain `question` or `prompt`")
 
         raw_gold = None
         for key in ("answer", "gold", "expected", "target"):
@@ -252,7 +292,7 @@ def load_gsm8k_dataset(
         gold = extract_gold_answer(raw_gold)
         if gold is None:
             raise SystemExit(
-                f"{dataset_path}:{idx + 1}: could not parse numeric ground truth from `answer`/`gold`/`expected`/`target`"
+                f"{loc}: could not parse numeric ground truth from `answer`/`gold`/`expected`/`target`"
             )
 
         items.append({"id": rec_id, "prompt": prompt_text, "gold": gold})
@@ -260,7 +300,7 @@ def load_gsm8k_dataset(
             break
 
     if not items:
-        raise SystemExit(f"Dataset JSONL is empty: {dataset_path}")
+        raise SystemExit(f"Dataset is empty: {dataset_path}")
     return items
 
 
@@ -647,7 +687,7 @@ def main() -> None:
         "--dataset",
         type=Path,
         default=None,
-        help="GSM8K JSONL dataset (`question`+`answer` or `prompt`+`answer`/`gold`) for built-in accuracy grading",
+        help="GSM8K dataset path (`.jsonl`, `.parquet`, or HF dataset directory) for built-in accuracy grading",
     )
     ap.add_argument("--prompts-jsonl", type=Path, default=None, help="Raw input prompts JSONL file")
     ap.add_argument("--out-jsonl", type=Path, default=None, help="Output generations JSONL file")
