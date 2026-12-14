@@ -243,6 +243,8 @@ class CpuAbiRunner:
         self.num_workers = max(1, num_workers)
         self.scratch_bytes = scratch_bytes
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.num_workers)
+        self._pool_sentinel = ctypes.c_uint64(0x4B45524E504F4F4C)
+        self._pool_handle_addr = ctypes.addressof(self._pool_sentinel)
 
         # Allocate 64-byte aligned per-worker scratch buffers matching KernCpuCtx contract.
         self._scratch_backing = [
@@ -254,8 +256,8 @@ class CpuAbiRunner:
             aligned = (base + 63) & ~63
             self._scratch_ptrs.append(aligned)
 
-        def _parallel_for(_handle: Any, total_chunks: int, fn: Any, user_ctx: Any) -> None:
-            if total_chunks == 0:
+        def _parallel_for(handle: Any, total_chunks: int, fn: Any, user_ctx: Any) -> None:
+            if not handle or int(handle) != self._pool_handle_addr or total_chunks == 0:
                 return
             n_threads = min(self.num_workers, total_chunks)
             per = (total_chunks + n_threads - 1) // n_threads
@@ -270,8 +272,8 @@ class CpuAbiRunner:
             for fut in futs:
                 fut.result()
 
-        def _parallel_steal(_handle: Any, total_chunks: int, fn: Any, user_ctx: Any) -> None:
-            if total_chunks == 0:
+        def _parallel_steal(handle: Any, total_chunks: int, fn: Any, user_ctx: Any) -> None:
+            if not handle or int(handle) != self._pool_handle_addr or total_chunks == 0:
                 return
             lock = threading.Lock()
             cursor = [0]
@@ -290,8 +292,12 @@ class CpuAbiRunner:
             for fut in futs:
                 fut.result()
 
-        def _thread_scratch(_handle: Any, worker_idx: int, out_bytes: Any) -> int:
-            idx = int(worker_idx) % self.num_workers
+        def _thread_scratch(handle: Any, worker_idx: int, out_bytes: Any) -> int:
+            idx = int(worker_idx)
+            if not handle or int(handle) != self._pool_handle_addr or idx < 0 or idx >= self.num_workers:
+                if out_bytes:
+                    out_bytes[0] = 0
+                return 0
             if out_bytes:
                 out_bytes[0] = self.scratch_bytes
             return self._scratch_ptrs[idx]
@@ -316,7 +322,7 @@ class CpuAbiRunner:
         ctx.flags = 0
         ctx.step_id = step_id
         ctx.watch_value = watch_value
-        ctx.pool_handle = None
+        ctx.pool_handle = ctypes.c_void_p(self._pool_handle_addr)
         ctx.cancel_flag = None
         ctx.reserved[0] = 0
         ctx.reserved[1] = 0
@@ -377,7 +383,9 @@ def run_compute_sanitizer(
     sanitizer = find_compute_sanitizer()
     full_cmd = [sanitizer, "--tool", tool, "--error-exitcode", "1", *cmd]
     proc = subprocess.run(full_cmd, cwd=cwd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0 or "ERROR SUMMARY: 0 errors" not in proc.stdout + proc.stderr:
+    combined = proc.stdout + proc.stderr
+    expected_ok = "RACECHECK SUMMARY: 0 hazards" if tool == "racecheck" else "ERROR SUMMARY: 0 errors"
+    if proc.returncode != 0 or expected_ok not in combined:
         raise RuntimeError(
             f"compute-sanitizer ({tool}) failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
         )

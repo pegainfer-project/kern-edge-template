@@ -9,9 +9,9 @@ Supports two execution modes and built-in progressive GSM8K grading (zero PyTorc
      Queries a running `kern-edge serve` instance via OpenAI `/v1/chat/completions`,
      Anthropic `/v1/messages`, or optional `lm-eval` (`--lm-eval --tasks <list>`).
 
-Progressive GSM8K bring-up ladder (`--dataset <gsm8k.jsonl>`):
+Progressive GSM8K bring-up ladder (`--dataset <gsm8k_dir_or_file>`):
   - Fast iteration:   `--limit 200`  (rapid debug loop catching template/norm/RoPE/MoE bugs)
-  - Full acceptance:  `--limit 0`    (full test set, e.g. 1,319 items, vs published HF/vLLM/SGLang reference score)
+  - Full acceptance:  `--limit 0`    (full test set, e.g. 1,319 items, vs published model-card / technical-report reference score)
 """
 
 from __future__ import annotations
@@ -19,17 +19,21 @@ from __future__ import annotations
 import argparse
 from decimal import Decimal, InvalidOperation
 import json
-import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import time
-import urllib.request
 from typing import Any
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = str(ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _common import find_kern_edge_bin  # noqa: E402
 
 DEFAULT_GSM8K_TEMPLATE = (
     "Solve the following math problem step by step. "
@@ -37,34 +41,22 @@ DEFAULT_GSM8K_TEMPLATE = (
     "Question: {question}"
 )
 
-_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d[\d,]*(?:\.\d+)?(?:/\d[\d,]*)?")
-_FRAC_RE = re.compile(r"\\(?:d|t)?frac\s*\{\s*(-?\d[\d,]*(?:\.\d+)?)\s*\}\s*\{\s*(-?\d[\d,]*(?:\.\d+)?)\s*\}")
+_NUM_BODY = r"(?:\d[\d,]*(?:\.\d+)?|\.\d+)"
+_FRAC_RE = re.compile(
+    rf"(-?)\\(?:d|t)?frac\s*\{{\s*(-?{_NUM_BODY})\s*\}}\s*\{{\s*(-?{_NUM_BODY})\s*\}}"
+)
+_FRAC_TOKEN = (
+    rf"(?<![A-Za-z0-9_])-?\\(?:d|t)?frac\s*\{{\s*-?{_NUM_BODY}\s*\}}\s*\{{\s*-?{_NUM_BODY}\s*\}}"
+)
+_NUM_TOKEN = rf"(?<![A-Za-z0-9_])(?:-[ \t]*\\?[\$£€]|\\?[\$£€][ \t]*-?|-[ \t]*)?{_NUM_BODY}(?:/{_NUM_BODY})?"
+_TOKEN_RE = re.compile(rf"(?:{_FRAC_TOKEN}|{_NUM_TOKEN})")
+
+_PHRASE_VAL = rf"(?:{_FRAC_TOKEN}|(?:-[ \t]*\\?[\$£€]|\\?[\$£€][ \t]*-?|-[ \t]*)?{_NUM_BODY}(?:/{_NUM_BODY})?)"
 _FINAL_PHRASE_RE = re.compile(
-    r"(?:final\s+answer|the\s+answer\s+is|answer)\s*(?:is|=|:)?\s*[\$£€]?\s*(-?\d[\d,]*(?:\.\d+)?)",
+    rf"(?:(?:final\s+answer|the\s+answer\s+is)[ \t]*(?:is|=|:)?[ \t]*(?:\*\*|\*|`|\$)*({_PHRASE_VAL})(?![ \t]*\))"
+    rf"|(?<![A-Za-z])answer[ \t]*(?:is|=|:)[ \t]*(?:\*\*|\*|`|\$)*({_PHRASE_VAL})(?![ \t]*\)|\.\s+[A-Za-z]))",
     re.IGNORECASE,
 )
-
-
-def find_kern_edge_bin(explicit: str = "") -> Path:
-    if explicit:
-        p = Path(explicit)
-        if not p.is_file():
-            raise SystemExit(f"`--kern-edge-bin` not found: {explicit}")
-        return p
-    env_bin = os.environ.get("KERN_EDGE_BIN", "").strip()
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file():
-            return p
-    found = shutil.which("kern-edge")
-    if found:
-        return Path(found)
-    sibling = ROOT.parent / "kern-edge" / "target" / "release" / "kern-edge"
-    if sibling.is_file():
-        return sibling
-    raise SystemExit(
-        "Could not locate `kern-edge` binary (set `KERN_EDGE_BIN`, pass `--kern-edge-bin`, or add to PATH)."
-    )
 
 
 def canonical_id_key(val: Any) -> str:
@@ -74,6 +66,10 @@ def canonical_id_key(val: Any) -> str:
 def strip_thinking(text: str) -> str:
     """Remove `<think>...</think>` reasoning blocks before extracting final answers."""
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.IGNORECASE | re.DOTALL)
+    # Handle chat templates that append `<think>\n` in the prompt so only `</think>` appears in output.
+    close_matches = list(re.finditer(r"</think>", cleaned, flags=re.IGNORECASE))
+    if close_matches:
+        cleaned = cleaned[close_matches[-1].end() :]
     # Handle truncated unclosed `<think>` if non-empty text precedes it.
     open_match = re.search(r"<think>", cleaned, flags=re.IGNORECASE)
     if open_match:
@@ -117,13 +113,17 @@ def parse_decimal(raw: str) -> Decimal | None:
     s = raw.strip()
     frac_m = _FRAC_RE.search(s)
     if frac_m:
-        num = parse_decimal(frac_m.group(1))
-        den = parse_decimal(frac_m.group(2))
+        sign = Decimal(-1) if frac_m.group(1) == "-" else Decimal(1)
+        num = parse_decimal(frac_m.group(2))
+        den = parse_decimal(frac_m.group(3))
         if num is not None and den is not None and den != 0:
-            return num / den
+            return (sign * num) / den
         return None
-    s = s.replace(",", "").replace("$", "").replace("£", "").replace("€", "").strip()
+    s = s.replace("\\$", "").replace(",", "").replace("$", "").replace("£", "").replace("€", "").strip()
+    s = re.sub(r"^-\s+", "-", s)
     s = s.rstrip(".,;:!?%")
+    if len(s) > 128:
+        return None
     if "/" in s:
         parts = s.split("/", 1)
         try:
@@ -131,35 +131,56 @@ def parse_decimal(raw: str) -> Decimal | None:
             den = Decimal(parts[1].strip())
             if den != 0:
                 return num / den
-        except InvalidOperation:
+        except (InvalidOperation, ValueError):
             return None
         return None
     try:
-        return Decimal(s)
-    except InvalidOperation:
+        val = Decimal(s)
+        return val if val.is_finite() else None
+    except (InvalidOperation, ValueError):
         return None
 
 
-def format_decimal(val: Decimal) -> str:
-    norm = val.normalize()
-    if norm == norm.to_integral_value():
-        return str(int(norm))
-    return format(norm, "f").rstrip("0").rstrip(".")
+def format_decimal(val: Decimal) -> str | None:
+    if not val.is_finite():
+        return None
+    try:
+        norm = val.normalize()
+        if norm == norm.to_integral_value():
+            return str(int(norm))
+        return format(norm, "f").rstrip("0").rstrip(".")
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
 
 
 def extract_number_from_fragment(fragment: str, *, take_first: bool) -> str | None:
     frag = fragment.strip()
-    frac_m = _FRAC_RE.search(frag)
-    if frac_m:
-        val = parse_decimal(frac_m.group(0))
-        if val is not None:
-            return format_decimal(val)
-    matches = _NUM_RE.findall(frag)
+    matches = _TOKEN_RE.findall(frag)
     if not matches:
         return None
-    candidate = matches[0] if take_first else matches[-1]
-    val = parse_decimal(candidate)
-    return format_decimal(val) if val is not None else None
+    ordered = matches if take_first else list(reversed(matches))
+    for candidate in ordered:
+        val = parse_decimal(candidate)
+        if val is not None:
+            formatted = format_decimal(val)
+            if formatted is not None:
+                return formatted
+    return None
+
+
+def _looks_like_gsm8k_hash_answer(fragment: str) -> bool:
+    """Return True if a `#### ...` payload looks like a numeric GSM8K answer rather than a Markdown heading."""
+    frag = fragment.strip()
+    if not frag:
+        return False
+    # Strip leading Markdown emphasis/code wrappers (e.g. `#### **42**`, `#### \`42\``).
+    frag = re.sub(r"^(?:\*\*|\*|`)+", "", frag).strip()
+    if not frag:
+        return False
+    # Reject Markdown headings like `#### Step 2: ...`, `#### 1. First step`, `#### Final Solution`.
+    if re.match(r"^[A-Za-z]", frag) or re.match(r"^\d+[.)]\s+[A-Za-z]", frag):
+        return False
+    return True
 
 
 def extract_gold_answer(raw: Any) -> str | None:
@@ -169,11 +190,12 @@ def extract_gold_answer(raw: Any) -> str | None:
     text = str(raw).strip()
     if not text:
         return None
-    hashes = re.findall(r"####\s*([^\n]+)", text)
-    if hashes:
-        ans = extract_number_from_fragment(hashes[-1], take_first=True)
-        if ans is not None:
-            return ans
+    hashes = re.findall(r"(?<!#)####(?!#)[ \t]*([^\n]+)", text)
+    for frag in reversed(hashes):
+        if _looks_like_gsm8k_hash_answer(frag):
+            ans = extract_number_from_fragment(frag, take_first=True)
+            if ans is not None:
+                return ans
     return extract_number_from_fragment(text, take_first=False)
 
 
@@ -183,12 +205,13 @@ def extract_predicted_answer(text: str) -> str | None:
     if not cleaned:
         return None
 
-    # 1. Standard GSM8K `#### <number>` delimiter
-    hashes = re.findall(r"####\s*([^\n]+)", cleaned)
-    if hashes:
-        ans = extract_number_from_fragment(hashes[-1], take_first=True)
-        if ans is not None:
-            return ans
+    # 1. Standard GSM8K `#### <number>` delimiter (ignoring Markdown headings like `#### Step 2:`)
+    hashes = re.findall(r"(?<!#)####(?!#)[ \t]*([^\n]+)", cleaned)
+    for frag in reversed(hashes):
+        if _looks_like_gsm8k_hash_answer(frag):
+            ans = extract_number_from_fragment(frag, take_first=True)
+            if ans is not None:
+                return ans
 
     # 2. LaTeX `\boxed{...}`
     boxed = extract_boxed_contents(cleaned)
@@ -198,7 +221,7 @@ def extract_predicted_answer(text: str) -> str | None:
             return ans
 
     # 3. Explicit final-answer phrasing
-    phrases = _FINAL_PHRASE_RE.findall(cleaned)
+    phrases = [m.group(1) or m.group(2) for m in _FINAL_PHRASE_RE.finditer(cleaned)]
     if phrases:
         ans = extract_number_from_fragment(phrases[-1], take_first=True)
         if ans is not None:
@@ -228,7 +251,7 @@ def resolve_dataset_files(dataset_path: Path) -> list[Path]:
     for base in (dataset_path / "main", dataset_path):
         if not base.is_dir():
             continue
-        for pattern in ("test-*.parquet", "*.parquet", "test*.jsonl", "*.jsonl"):
+        for pattern in ("test*.parquet", "*.parquet", "test*.jsonl", "*.jsonl"):
             found = sorted(p for p in base.glob(pattern) if p.is_file())
             if found:
                 return found
@@ -248,7 +271,7 @@ def iter_dataset_rows(files: list[Path]) -> list[tuple[str, dict[str, Any]]]:
             except ModuleNotFoundError as exc:
                 raise SystemExit(
                     f"Reading Parquet dataset `{path}` requires `pyarrow` "
-                    "(run `uv sync --python 3.12` or `uv pip install -r pyproject.toml`)."
+                    "(run `uv sync --python 3.12`)."
                 ) from exc
             table = pq.read_table(path)
             for idx, obj in enumerate(table.to_pylist()):
@@ -274,7 +297,8 @@ def load_gsm8k_dataset(
 
     items: list[dict[str, Any]] = []
     for loc, obj in raw_rows:
-        rec_id = obj.get("id", len(items))
+        raw_id = obj.get("id")
+        rec_id = raw_id if raw_id is not None else len(items)
 
         if "prompt" in obj and obj["prompt"] is not None:
             prompt_text = str(obj["prompt"])
@@ -315,6 +339,75 @@ def load_jsonl_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def prepare_resume_jsonl(path: Path) -> tuple[list[dict[str, Any]], bool]:
+    """Load existing JSONL for `--resume`, truncating any incomplete trailing line safely.
+
+    Mirrors `kern-edge run --resume` (`batch.rs`): invalid UTF-8 or malformed JSON on the
+    final line is truncated in place with a warning; corruption on earlier lines fails closed.
+    Returns `(records, needs_leading_newline)`.
+    """
+    if not path.is_file():
+        return [], False
+
+    raw = path.read_bytes()
+    records: list[dict[str, Any]] = []
+    valid_prefix_bytes = 0
+    had_truncated_tail = False
+
+    offset = 0
+    line_no = 0
+    total_len = len(raw)
+    while offset < total_len:
+        nl_idx = raw.find(b"\n", offset)
+        line_end = (nl_idx + 1) if nl_idx >= 0 else total_len
+        is_last = line_end == total_len
+        line_no += 1
+
+        raw_line = raw[offset:line_end]
+        try:
+            line_str = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if is_last:
+                had_truncated_tail = True
+                print(
+                    f"warning: truncating incomplete UTF-8 trailing line {line_no} in `{path}` during --resume: {exc}",
+                    file=sys.stderr,
+                )
+                break
+            raise SystemExit(f"{path}:{line_no}: invalid UTF-8 in existing `--out-jsonl`: {exc}") from exc
+
+        stripped = line_str.strip()
+        if not stripped:
+            valid_prefix_bytes = line_end
+            offset = line_end
+            continue
+
+        try:
+            val = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            if is_last:
+                had_truncated_tail = True
+                print(
+                    f"warning: truncating incomplete trailing line {line_no} in `{path}` during --resume: {exc}",
+                    file=sys.stderr,
+                )
+                break
+            raise SystemExit(f"{path}:{line_no}: corrupted JSONL line in existing `--out-jsonl`: {exc}") from exc
+
+        if isinstance(val, dict):
+            records.append(val)
+        valid_prefix_bytes = line_end
+        offset = line_end
+
+    if had_truncated_tail:
+        with path.open("r+b") as fout:
+            fout.truncate(valid_prefix_bytes)
+
+    retained = raw[:valid_prefix_bytes]
+    needs_leading_newline = len(retained) > 0 and not retained.endswith(b"\n")
+    return records, needs_leading_newline
+
+
 def grade_dataset_records(
     dataset_items: list[dict[str, Any]],
     out_records: list[dict[str, Any]],
@@ -341,7 +434,7 @@ def grade_dataset_records(
             continue
 
         matched_records.append(rec)
-        gen_text = str(rec.get("generated_text", ""))
+        gen_text = str(rec.get("generated_text") or "")
         pred = extract_predicted_answer(gen_text)
         if pred is not None:
             extracted += 1
@@ -403,7 +496,7 @@ def prepare_batch_prompts_file(
         return prompts_path
 
     if args.prompts_jsonl is None:
-        raise SystemExit("`--mode batch` requires `--dataset <gsm8k.jsonl>` or `--prompts-jsonl <path>`.")
+        raise SystemExit("`--mode batch` requires `--dataset <gsm8k_dir_or_file>` or `--prompts-jsonl <path>`.")
     if not args.prompts_jsonl.is_file():
         raise SystemExit(f"Input JSONL not found: {args.prompts_jsonl}")
 
@@ -441,7 +534,8 @@ def run_batch_mode(args: argparse.Namespace) -> dict[str, Any]:
             args.temperature if args.temperature is not None else (0.0 if dataset_items is not None else None)
         )
 
-        kern_edge = find_kern_edge_bin(args.kern_edge_bin)
+        kern_edge = find_kern_edge_bin(args.kern_edge_bin, required=True)
+        assert kern_edge is not None
         cmd: list[str] = [str(kern_edge)]
         if args.config is not None:
             cmd.extend(["--config", str(args.config)])
@@ -478,8 +572,11 @@ def run_batch_mode(args: argparse.Namespace) -> dict[str, Any]:
 
         print("Running:", " ".join(cmd), file=sys.stderr)
         subprocess.run(cmd, cwd=ROOT, check=True)
-    elif dataset_items is None:
-        raise SystemExit("`--score-only` requires `--dataset <gsm8k.jsonl>` and an existing `--out-jsonl`.")
+    else:
+        if dataset_items is None:
+            raise SystemExit("`--score-only` requires `--dataset <gsm8k_dir_or_file>` and an existing `--out-jsonl`.")
+        if not out_jsonl.is_file():
+            raise SystemExit(f"`--score-only` requires an existing `--out-jsonl` file: {out_jsonl}")
 
     elapsed_s = round(time.monotonic() - t0, 2)
     records = load_jsonl_records(out_jsonl)
@@ -527,10 +624,17 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     base_url = args.url.rstrip("/")
 
+    def _join_api(suffix: str) -> str:
+        if base_url.endswith(suffix):
+            return base_url
+        if base_url.endswith("/v1") and suffix.startswith("/v1/"):
+            return f"{base_url}{suffix[3:]}"
+        return f"{base_url}{suffix}"
+
     if args.lm_eval:
         if not shutil.which("lm_eval"):
             raise SystemExit("`lm_eval` not found on PATH; install optional `lm-eval` (`uv pip install 'lm-eval>=0.4'`).")
-        endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/v1/chat/completions"
+        endpoint = _join_api("/v1/chat/completions")
         model_args = (
             f"model={args.model},base_url={endpoint},"
             f"num_concurrent={args.concurrent},tokenized_requests=False"
@@ -572,12 +676,26 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
         if args.limit > 0:
             prompts = prompts[: args.limit]
     else:
-        raise SystemExit("`--mode server` requires `--dataset <gsm8k.jsonl>`, `--prompts-jsonl <path>`, or `--lm-eval`.")
+        raise SystemExit(
+            "`--mode server` requires `--dataset <gsm8k_dir_or_file>`, `--prompts-jsonl <path>`, or `--lm-eval`."
+        )
 
     out_jsonl = args.out_jsonl or args.out.with_suffix(".jsonl")
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
 
-    existing_records = load_jsonl_records(out_jsonl) if (args.resume or args.score_only) else []
+    if args.score_only:
+        if dataset_items is None:
+            raise SystemExit("`--score-only` requires `--dataset <gsm8k_dir_or_file>` and an existing `--out-jsonl`.")
+        if not out_jsonl.is_file():
+            raise SystemExit(f"`--score-only` requires an existing `--out-jsonl` file: {out_jsonl}")
+        existing_records = load_jsonl_records(out_jsonl)
+        needs_leading_newline = False
+    elif args.resume:
+        existing_records, needs_leading_newline = prepare_resume_jsonl(out_jsonl)
+    else:
+        existing_records = []
+        needs_leading_newline = False
+
     done_ids = {canonical_id_key(r["id"]) for r in existing_records if "id" in r}
 
     t0 = time.monotonic()
@@ -586,16 +704,23 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
         default_temp = args.temperature if args.temperature is not None else 0.0
         mode_flag = "a" if args.resume and out_jsonl.is_file() else "w"
         with out_jsonl.open(mode_flag, encoding="utf-8") as fout:
+            if mode_flag == "a" and needs_leading_newline:
+                fout.write("\n")
+                fout.flush()
             for idx, item in enumerate(prompts):
-                rec_id = item.get("id", idx)
+                raw_id = item.get("id")
+                rec_id = raw_id if raw_id is not None else idx
                 if args.resume and canonical_id_key(rec_id) in done_ids:
                     continue
                 text = str(item["prompt"])
                 max_toks = int(item.get("max_tokens", default_max_toks))
                 temp = float(item.get("temperature", default_temp))
+                eff_system = item.get("system") if item.get("system") is not None else args.system
+                eff_seed = item.get("seed") if item.get("seed") is not None else args.seed
+                eff_no_think = bool(item.get("no_think", args.no_think))
 
                 if args.api == "anthropic":
-                    endpoint = base_url if base_url.endswith("/v1/messages") else f"{base_url}/v1/messages"
+                    endpoint = _join_api("/v1/messages")
                     headers = {
                         "Content-Type": "application/json",
                         "anthropic-version": "2023-06-01",
@@ -606,23 +731,25 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
                         "temperature": temp,
                         "messages": [{"role": "user", "content": text}],
                     }
-                    if args.system:
-                        payload["system"] = args.system
+                    if eff_system is not None:
+                        payload["system"] = str(eff_system)
+                    if eff_seed is not None:
+                        payload["seed"] = int(eff_seed)
+                    if eff_no_think:
+                        payload["thinking"] = {"type": "disabled"}
                     resp = post_json(endpoint, payload, headers, timeout=args.timeout)
                     blocks = resp.get("content", [])
                     generated_text = "".join(
-                        str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+                        str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
                     )
-                    finish_reason = str(resp.get("stop_reason", ""))
+                    finish_reason = str(resp.get("stop_reason") or "")
                     decode_tokens = int(resp.get("usage", {}).get("output_tokens", 0))
                 else:
-                    endpoint = (
-                        base_url if base_url.endswith("/v1/chat/completions") else f"{base_url}/v1/chat/completions"
-                    )
+                    endpoint = _join_api("/v1/chat/completions")
                     headers = {"Content-Type": "application/json"}
                     messages: list[dict[str, str]] = []
-                    if args.system:
-                        messages.append({"role": "system", "content": args.system})
+                    if eff_system is not None:
+                        messages.append({"role": "system", "content": str(eff_system)})
                     messages.append({"role": "user", "content": text})
                     payload = {
                         "model": args.model,
@@ -630,11 +757,15 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
                         "temperature": temp,
                         "messages": messages,
                     }
+                    if eff_seed is not None:
+                        payload["seed"] = int(eff_seed)
+                    if eff_no_think:
+                        payload["enable_thinking"] = False
                     resp = post_json(endpoint, payload, headers, timeout=args.timeout)
                     choices = resp.get("choices", [])
                     msg = choices[0].get("message", {}) if choices else {}
-                    generated_text = str(msg.get("content", ""))
-                    finish_reason = str(choices[0].get("finish_reason", "")) if choices else ""
+                    generated_text = str(msg.get("content") or "")
+                    finish_reason = str(choices[0].get("finish_reason") or "") if choices else ""
                     decode_tokens = int(resp.get("usage", {}).get("completion_tokens", 0))
 
                 rec = {
@@ -722,7 +853,7 @@ def main() -> None:
         help="Optional accuracy floor in [0.0, 1.0]; exit non-zero if accuracy < min-accuracy",
     )
     ap.add_argument("--chat", action="store_true", help="Apply HF chat template in batch mode")
-    ap.add_argument("--no-think", action="store_true", help="Disable thinking tags in batch mode")
+    ap.add_argument("--no-think", action="store_true", help="Disable thinking mode (batch and server modes)")
     ap.add_argument("--speculative", action="store_true", help="Enable speculative decoding in batch mode")
     ap.add_argument("--config", type=Path, default=None, help="Optional kern-edge.toml path")
     ap.add_argument("--target", default=None, help="Optional target name in kern-edge.toml")
@@ -751,9 +882,39 @@ def main() -> None:
     ap.add_argument("--concurrent", type=int, default=1, help="Concurrent HTTP requests for lm-eval")
     args = ap.parse_args()
 
+    # Resolve all CLI Path args before spawning subprocesses with cwd=ROOT.
+    for attr in (
+        "dataset",
+        "prompts_jsonl",
+        "out_jsonl",
+        "out",
+        "config",
+        "manifest",
+        "kernels",
+        "weights",
+        "draft_weights",
+        "kew_cache",
+        "tokenizer",
+        "machine",
+        "nvme_dir",
+    ):
+        val = getattr(args, attr)
+        if isinstance(val, Path):
+            setattr(args, attr, val.resolve())
+
+    if args.min_accuracy is not None and not (0.0 <= args.min_accuracy <= 1.0):
+        raise SystemExit(
+            f"`--min-accuracy` must be in [0.0, 1.0] (got {args.min_accuracy}); "
+            "pass a fraction such as 0.85, not a percentage."
+        )
+
     summary = run_batch_mode(args) if args.mode == "batch" else run_server_mode(args)
 
-    if args.min_accuracy is not None and "accuracy" in summary:
+    if args.min_accuracy is not None:
+        if "accuracy" not in summary:
+            raise SystemExit(
+                "`--min-accuracy` requires a graded `--dataset` run (summary has no `accuracy` metric)."
+            )
         acc = float(summary["accuracy"])
         if acc < args.min_accuracy:
             raise SystemExit(

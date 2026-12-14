@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """L1 reference-free runtime invariants wrapper calling `kern-edge test invariants --json`.
 
-Enforces exit code 0 with 0 failed and 0 skipped invariants:
+Enforces exit code 0 with non-empty results, `pass == true`, and 0 failed/skipped invariants:
   - Eager == CUDA Graph replay invariance
   - Single-chunk == multi-chunk prefill invariance
   - Forced LRU cache eviction invariance
@@ -14,33 +14,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = str(ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _common import find_kern_edge_bin  # noqa: E402
 
 
-def find_kern_edge_bin(explicit: str = "") -> Path:
-    if explicit:
-        p = Path(explicit)
-        if not p.is_file():
-            raise SystemExit(f"`--kern-edge-bin` not found: {explicit}")
-        return p
-    env_bin = os.environ.get("KERN_EDGE_BIN", "").strip()
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file():
-            return p
-    found = shutil.which("kern-edge")
-    if found:
-        return Path(found)
-    sibling = ROOT.parent / "kern-edge" / "target" / "release" / "kern-edge"
-    if sibling.is_file():
-        return sibling
-    raise SystemExit("Could not locate `kern-edge` binary (set `KERN_EDGE_BIN`, pass `--kern-edge-bin`, or add to PATH).")
+def _resolve_opt(path: Path | None) -> Path | None:
+    return path.resolve() if path is not None else None
 
 
 def run_invariants(argv: list[str] | None = None) -> dict:
@@ -72,24 +59,27 @@ def run_invariants(argv: list[str] | None = None) -> dict:
     ap.add_argument("--kern-edge-bin", default="", help="Optional path to `kern-edge` binary")
     args = ap.parse_args(argv)
 
-    kern_edge = find_kern_edge_bin(args.kern_edge_bin)
+    kern_edge = find_kern_edge_bin(args.kern_edge_bin, required=True)
+    assert kern_edge is not None
+
     cmd: list[str] = [str(kern_edge)]
-    if args.config is not None:
-        cmd.extend(["--config", str(args.config)])
+    config_path = _resolve_opt(args.config)
+    if config_path is not None:
+        cmd.extend(["--config", str(config_path)])
     if args.target is not None:
         cmd.extend(["--target", args.target])
     cmd.extend(["test", "invariants", "--json"])
 
     opt_pairs = [
-        ("--manifest", args.manifest),
-        ("--kernels", args.kernels),
-        ("--weights", args.weights),
-        ("--draft-weights", args.draft_weights),
-        ("--kew-cache", args.kew_cache),
-        ("--machine", args.machine),
+        ("--manifest", _resolve_opt(args.manifest)),
+        ("--kernels", _resolve_opt(args.kernels)),
+        ("--weights", _resolve_opt(args.weights)),
+        ("--draft-weights", _resolve_opt(args.draft_weights)),
+        ("--kew-cache", _resolve_opt(args.kew_cache)),
+        ("--machine", _resolve_opt(args.machine)),
         ("--gpu", args.gpu),
         ("--ram-budget", args.ram_budget),
-        ("--nvme-dir", args.nvme_dir),
+        ("--nvme-dir", _resolve_opt(args.nvme_dir)),
         ("--tokens", args.tokens),
         ("--cos-tol", args.cos_tol),
         ("--kl-tol", args.kl_tol),
@@ -112,13 +102,22 @@ def run_invariants(argv: list[str] | None = None) -> dict:
             f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         ) from exc
 
-    results = report.get("results", report.get("invariants", []))
-    failed = [r for r in results if str(r.get("status", "")).lower() == "fail"]
-    skipped = [r for r in results if str(r.get("status", "")).lower() == "skipped"]
-
-    if proc.returncode != 0 or failed or skipped:
+    results = report.get("results", report.get("invariants"))
+    if not isinstance(results, list) or not results:
         raise AssertionError(
-            f"L1 invariants gate failed (rc={proc.returncode}, failed={len(failed)}, skipped={len(skipped)}):\n"
+            f"L1 invariants gate failed: empty or missing results (rc={proc.returncode}):\n"
+            f"{json.dumps(report, indent=2)}\n{proc.stderr}"
+        )
+
+    non_pass = [
+        r
+        for r in results
+        if not isinstance(r, dict) or str(r.get("status", "")).lower() != "pass"
+    ]
+    if proc.returncode != 0 or report.get("pass") is not True or non_pass:
+        raise AssertionError(
+            f"L1 invariants gate failed (rc={proc.returncode}, pass={report.get('pass')!r}, "
+            f"non_pass={len(non_pass)}/{len(results)}):\n"
             f"{json.dumps(report, indent=2)}\n{proc.stderr}"
         )
     return report

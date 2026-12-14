@@ -5,7 +5,7 @@ Exercises:
   1. `example_cpu.so` on pure CPU via the 96-byte `KernCpuCtx` C-ABI harness
      (multi-worker `parallel_steal` + 64B-aligned `thread_scratch` + negative ABI checks).
   2. `example_gpu.cubin` on GPU via pure-Python `ctypes` `CudaDriver`
-     (`init_ram_weights`, `embed_step`, `shared_branch`, `combine_layer`, `copy_output`).
+     (`init_ram_weights`, `embed_step`, `publish_layer`, `shared_branch`, `combine_layer`, `copy_output`).
 """
 
 from __future__ import annotations
@@ -18,7 +18,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "scripts"))
 
+from _common import resolve_targets  # noqa: E402
 from harness import CpuAbiRunner, CudaDriver, run_compute_sanitizer  # noqa: E402
 
 
@@ -27,6 +29,13 @@ def discover_kernels_dir(explicit: Path | None = None) -> Path:
         return explicit
     kroot = ROOT / "artifacts" / "kernels"
     if kroot.is_dir():
+        try:
+            gpu_arch, cpu_isa = resolve_targets()
+            preferred = kroot / f"{gpu_arch}-{cpu_isa}"
+            if (preferred / "example_cpu.so").is_file() and (preferred / "example_gpu.cubin").is_file():
+                return preferred
+        except SystemExit:
+            pass
         dirs = sorted(p for p in kroot.iterdir() if p.is_dir())
         if len(dirs) == 1:
             return dirs[0]
@@ -126,13 +135,20 @@ def test_example_gpu_cubin(kernels_dir: Path | None = None, gpu: int = 0) -> Non
         d_cache = cu.alloc(64)
         d_x = cu.alloc(total * 4)
         d_gpu = cu.alloc(total * 4)
+        d_mb_io_x = cu.alloc(total * 4)
+        d_mb_done = cu.alloc(8)
+        d_mb_ready = cu.alloc(8)
         d_cpu = cu.alloc(total * 4)
         d_shared = cu.alloc(total * 4)
+        d_combined = cu.alloc(total * 4)
         d_out = cu.alloc(total * 4)
 
         cu.copy_htod(d_tok, struct.pack(f"<{rows}q", *tokens))
         cu.copy_htod(d_pos, struct.pack(f"<{rows}i", *positions))
         cu.copy_htod(d_cap, struct.pack("<Q", cap_val))
+        # Pre-set mb_done=1 to verify publish_layer resets it to 0 before setting mb_ready.
+        cu.copy_htod(d_mb_done, struct.pack("<Q", 1))
+        cu.copy_htod(d_mb_ready, struct.pack("<Q", 0))
 
         # 1. init_ram_weights
         cu.launch(
@@ -142,15 +158,31 @@ def test_example_gpu_cubin(kernels_dir: Path | None = None, gpu: int = 0) -> Non
             (256, 1, 1),
             [ctypes.c_uint64(d_ram_w), ctypes.c_uint32(num_layers), ctypes.c_uint32(dim)],
         )
-        # 2. embed_step (packed 56B EmbedArgs)
+        # 2. embed_step (packed 56B EmbedArgs: num_seqs=1)
         embed_pack = struct.pack(
-            "<QQQQQIIII", d_tok, d_pos, d_cap, d_cache, d_x, rows, dim, max_ctx, 0
+            "<QQQQQIIII", d_tok, d_pos, d_cap, d_cache, d_x, rows, dim, max_ctx, 1
         )
         embed_arg = (ctypes.c_ubyte * len(embed_pack)).from_buffer_copy(embed_pack)
         cu.launch("example_gpu", "embed_step", (grid_x, 1, 1), (256, 1, 1), [embed_arg])
 
-        # 3. shared_branch -> combine_layer -> copy_output
+        # 3. publish_layer (packed 56B PublishArgs: exercises __syncthreads, __threadfence_system, doorbell)
         layer = 0
+        publish_pack = struct.pack(
+            "<QQQQQIIII",
+            d_x,
+            d_gpu,
+            d_mb_io_x,
+            d_mb_done,
+            d_mb_ready,
+            layer,
+            rows,
+            dim,
+            16384,
+        )
+        publish_arg = (ctypes.c_ubyte * len(publish_pack)).from_buffer_copy(publish_pack)
+        cu.launch("example_gpu", "publish_layer", (1, 1, 1), (256, 1, 1), [publish_arg])
+
+        # 4. shared_branch -> combine_layer -> copy_output
         cu.launch(
             "example_gpu",
             "shared_branch",
@@ -170,10 +202,10 @@ def test_example_gpu_cubin(kernels_dir: Path | None = None, gpu: int = 0) -> Non
             (grid_x, 1, 1),
             (256, 1, 1),
             [
-                ctypes.c_uint64(d_x),
+                ctypes.c_uint64(d_gpu),
                 ctypes.c_uint64(d_cpu),
                 ctypes.c_uint64(d_shared),
-                ctypes.c_uint64(d_gpu),
+                ctypes.c_uint64(d_combined),
                 ctypes.c_uint32(rows),
                 ctypes.c_uint32(dim),
             ],
@@ -184,7 +216,7 @@ def test_example_gpu_cubin(kernels_dir: Path | None = None, gpu: int = 0) -> Non
             (grid_x, 1, 1),
             (256, 1, 1),
             [
-                ctypes.c_uint64(d_gpu),
+                ctypes.c_uint64(d_combined),
                 ctypes.c_uint64(d_out),
                 ctypes.c_uint32(rows),
                 ctypes.c_uint32(dim),
@@ -195,7 +227,14 @@ def test_example_gpu_cubin(kernels_dir: Path | None = None, gpu: int = 0) -> Non
         got_cache = struct.unpack("<Q", cu.copy_dtoh(d_cache, 8))[0]
         assert got_cache == cap_val, f"expert_cache[0] = {got_cache}, expected {cap_val}"
 
+        got_mb_done = struct.unpack("<Q", cu.copy_dtoh(d_mb_done, 8))[0]
+        got_mb_ready = struct.unpack("<Q", cu.copy_dtoh(d_mb_ready, 8))[0]
+        exp_doorbell = ((layer + 1) << 48) | ((rows & 0xFFFF) << 32) | dim
+        assert got_mb_done == 0, f"publish_layer mb_done = {got_mb_done}, expected 0"
+        assert got_mb_ready == exp_doorbell, f"publish_layer mb_ready = {got_mb_ready:#x}, expected {exp_doorbell:#x}"
+
         got_w = struct.unpack(f"<{num_layers * dim}f", cu.copy_dtoh(d_ram_w, num_layers * dim * 4))
+        got_mb_x = struct.unpack(f"<{total}f", cu.copy_dtoh(d_mb_io_x, total * 4))
         got_out = struct.unpack(f"<{total}f", cu.copy_dtoh(d_out, total * 4))
 
         for l_idx in range(num_layers):
@@ -203,14 +242,32 @@ def test_example_gpu_cubin(kernels_dir: Path | None = None, gpu: int = 0) -> Non
                 exp_w = (l_idx + 1) * 0.5 + (c % 7) * 0.125
                 assert abs(got_w[l_idx * dim + c] - exp_w) < 1e-5
 
+        gpu_scale = 1.0 + 0.25 * (layer + 1)
+        max_mb_err = 0.0
         max_err = 0.0
         for r in range(rows):
             for c in range(dim):
                 x_val = (tokens[r] + positions[r]) * 0.01 + c * 0.001 + max_ctx * 0.0001
+                gpu_val = x_val * gpu_scale
                 shared_val = x_val * 0.5 + (layer + 1)
-                exp = x_val + 0.0 + shared_val
-                max_err = max(max_err, abs(got_out[r * dim + c] - exp))
+                exp = gpu_val + 0.0 + shared_val
+                idx = r * dim + c
+                max_mb_err = max(max_mb_err, abs(got_mb_x[idx] - x_val))
+                max_err = max(max_err, abs(got_out[idx] - exp))
+        assert max_mb_err < 1e-5, f"publish_layer mb_io_x mismatch: max_err={max_mb_err}"
         assert max_err < 1e-4, f"GPU output mismatch: max_err={max_err}"
+
+        # 5. publish_layer empty-work bypass path (`rows == 0` -> sets mb_done=1 without ringing mb_ready)
+        cu.copy_htod(d_mb_done, struct.pack("<Q", 0))
+        cu.copy_htod(d_mb_ready, struct.pack("<Q", 0))
+        bypass_pack = struct.pack(
+            "<QQQQQIIII", d_x, d_gpu, d_mb_io_x, d_mb_done, d_mb_ready, layer, 0, dim, 16384
+        )
+        bypass_arg = (ctypes.c_ubyte * len(bypass_pack)).from_buffer_copy(bypass_pack)
+        cu.launch("example_gpu", "publish_layer", (1, 1, 1), (256, 1, 1), [bypass_arg])
+        cu.synchronize()
+        assert struct.unpack("<Q", cu.copy_dtoh(d_mb_done, 8))[0] == 1
+        assert struct.unpack("<Q", cu.copy_dtoh(d_mb_ready, 8))[0] == 0
 
 
 def main() -> None:
@@ -218,21 +275,27 @@ def main() -> None:
     ap.add_argument("--kernels", type=Path, default=None, help="Compiled kernels directory")
     ap.add_argument("--gpu", type=int, default=0, help="CUDA device index")
     ap.add_argument("--cpu-only", action="store_true", help="Run only pure-CPU C-ABI unit test")
-    ap.add_argument("--sanitize", action="store_true", help="Re-run GPU test under compute-sanitizer memcheck")
+    ap.add_argument(
+        "--sanitize",
+        action="store_true",
+        help="Re-run GPU test under compute-sanitizer (memcheck, synccheck, racecheck)",
+    )
     args = ap.parse_args()
 
-    test_example_cpu_cabi(args.kernels)
+    kernels_dir = args.kernels.resolve() if args.kernels is not None else None
+    test_example_cpu_cabi(kernels_dir)
     print("L0 CPU C-ABI (96B KernCpuCtx) test: PASS")
 
     if not args.cpu_only:
         if args.sanitize:
             cmd = [sys.executable, str(Path(__file__).resolve()), "--gpu", str(args.gpu)]
-            if args.kernels is not None:
-                cmd.extend(["--kernels", str(args.kernels)])
-            run_compute_sanitizer(cmd, tool="memcheck", cwd=ROOT)
-            print("L0 GPU .cubin + compute-sanitizer memcheck test: PASS")
+            if kernels_dir is not None:
+                cmd.extend(["--kernels", str(kernels_dir)])
+            for tool in ("memcheck", "synccheck", "racecheck"):
+                run_compute_sanitizer(cmd, tool=tool, cwd=ROOT)
+            print("L0 GPU .cubin + compute-sanitizer (memcheck, synccheck, racecheck) test: PASS")
         else:
-            test_example_gpu_cubin(args.kernels, gpu=args.gpu)
+            test_example_gpu_cubin(kernels_dir, gpu=args.gpu)
             print("L0 GPU .cubin test: PASS")
 
 
