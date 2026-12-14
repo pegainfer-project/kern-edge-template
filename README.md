@@ -16,9 +16,7 @@ mandatory `lm-eval`. Once installed, no additional Python packages are needed fo
 `kern-edge-bringup`, `system-roofline`, or `kern-edge-optimize`.
 
 ```bash
-uv venv -p 3.12
-uv pip install -r pyproject.toml
-# Equivalently: `uv sync --python 3.12`
+uv sync --python 3.12
 source .venv/bin/activate
 ```
 
@@ -57,7 +55,7 @@ flock /tmp/kern-edge-gpu0.lock kern-edge run --program decode --steps 5 --dump-t
 - `kern-edge.toml.example` — Template for local gitignored `kern-edge.toml` workspace bindings.
 - `kernels/cuda/` — CUDA kernel sources compiled to reproducible SHA-256 pinned `.cubin` artifacts.
 - `kernels/cpu/` — Host C11/C++17 `cpu_cabi` kernel sources linked against `<kern_edge_cpu_abi.h>`.
-- `scripts/` — Self-contained Python tooling (`build.py`, `gen.py`, `check.py`, `pack.py`, `emit_op_specs.py`).
+- `scripts/` — Self-contained stdlib-only Python tooling (`_common.py`, `build.py`, `gen.py`, `check.py`, `pack.py`, `emit_op_specs.py`).
 - `workloads/` — `kern-edge bench` `[[scenarios]]` definitions (`serve.toml` and `guard.toml`).
 - `tests/` — 3-tier verification: `unit/` (L0 pure-NumPy/C-ABI/CUDA), `invariants/` (L1 runtime invariants), and `e2e/` (L2 built-in progressive GSM8K & server evaluator).
 - `upstreams.json` — Provenance and SHA-256 ledger for any copied or adapted external source files.
@@ -65,8 +63,8 @@ flock /tmp/kern-edge-gpu0.lock kern-edge run --program decode --steps 5 --dump-t
 
 ## Customization Workflow
 
-1. Create `.venv` once (`uv venv -p 3.12 && uv pip install -r pyproject.toml`) and update `model.toml`, `precision.toml`, and `kernels.toml` for your model architecture.
+1. Create `.venv` once (`uv sync --python 3.12`) and update `model.toml`, `precision.toml`, and `kernels.toml` for your model architecture.
 2. Implement or extract GPU `.cu` and CPU `.c`/`.cpp` kernels under `kernels/cuda/` and `kernels/cpu/`, verifying each op in L0 (`tests/unit/`) against pure FP32/FP64 NumPy math.
 3. Replace the starter graph in `scripts/gen.py` with your `edge-1` manifest profiles (`block0` 4-layer bring-up slice first, then full-layer `uva`/`dma`/`spec_decode`).
-4. Pass pure-CPU `scripts/check.py --strict-lint`, L1 `tests/invariants/test_invariants.py`, and L2 GSM8K validation (`tests/e2e/run_eval.py --mode batch --dataset <gsm8k_dir_or_file> --chat --resume` with `--limit 200` for fast iteration and `--limit 0` for full acceptance against published HF/vLLM/SGLang reference scores; accepts `.parquet`, `.jsonl`, or HF dataset directories directly), debugging any mismatch with `kern-edge dump --after <label>:<buf>` and L0 tests.
-5. Freeze the SHA-256 baseline anchor (`kern-edge test logits record`), then optimize across Tier A (macro topology) and Tier B (micro kernels) using `scripts/emit_op_specs.py`, `kern-edge test span`, `kern-edge test logits`, and `kern-edge bench --compare --abba-rounds 2`.
+4. Pass pure-CPU `scripts/check.py --strict-lint`, L1 `tests/invariants/test_invariants.py`, and L2 GSM8K validation (`tests/e2e/run_eval.py --mode batch --dataset <gsm8k_dir_or_file> --chat --resume` with `--limit 200` for fast iteration and `--limit 0` for full acceptance against published model-card / technical-report reference scores; accepts `.parquet`, `.jsonl`, or HF dataset directories directly), debugging any mismatch with `kern-edge dump --after <label>:<buf> --out <dir>` and L0 tests.
+5. Freeze the SHA-256 baseline anchor (`kern-edge test logits record`), then optimize across Tier A (macro topology) and Tier B (micro kernels) using `scripts/emit_op_specs.py`, `kern-edge test span`, `kern-edge test logits check`, and `kern-edge bench --compare <cand> --abba-rounds 2`.

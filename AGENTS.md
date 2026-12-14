@@ -8,7 +8,7 @@ Conventions for agents working in a `kern-edge-<model>` repository.
 - **Source of truth**: `pyproject.toml`, `model.toml`, `precision.toml`, `kernels.toml`, `kernels/`, `scripts/`, `workloads/`, and `tests/` define the model package. Never commit build outputs (`build/`, `artifacts/`, `out/`), machine-local configs (`kern-edge.toml`, `machine.toml`), `.kew` caches, `.venv/`, or ephemeral workflow state (`.kern-edge/`, `workbench/`).
 - **One-time Python environment**: Set up `.venv/` once via `uv sync --python 3.12` (or `uv venv -p 3.12 && uv pip install -r pyproject.toml`). This installs the full lean dependency set (`numpy`, `ml-dtypes`, `safetensors`, `pyarrow`, `pytest`, `jsonschema`, `pyyaml`) with zero PyTorch or `transformers`; prefer `.venv/bin/python` for all repo scripts, probes, unit tests, and skills (`kern-edge-bringup`, `system-roofline`, `kern-edge-optimize`).
 - **Zero-JIT runtime**: `kern-edge` loads standalone `.cubin` and `cpu_cabi` `.so` artifacts strictly by SHA-256 and executes verified `edge-1` manifests without Python or runtime JIT compilation.
-- **Self-contained scripts**: Scripts under `scripts/` stay self-contained with zero imports from `kern-edge` source directories (`build.py`, `check.py`, `pack.py`, and `emit_op_specs.py` use stdlib only; `tests/e2e/run_eval.py` uses stdlib plus `pyarrow` when reading `.parquet`).
+- **Self-contained scripts**: Scripts under `scripts/` stay self-contained with zero imports from `kern-edge` source directories (`_common.py`, `build.py`, `gen.py`, `check.py`, `pack.py`, and `emit_op_specs.py` use stdlib only; `tests/e2e/run_eval.py` uses stdlib plus `pyarrow` when reading `.parquet`).
 
 ## Dual-Target Kernel Rules
 
@@ -33,11 +33,11 @@ Conventions for agents working in a `kern-edge-<model>` repository.
 ## Verification & Two-Tier Optimization Gates
 
 1. **Static & lint gate (pure CPU)**: `.venv/bin/python scripts/check.py --strict-lint`.
-2. **Level 0 (Operator)**: `tests/unit/` covering both CPU `cpu_cabi` `.so` (96-byte `KernCpuCtx`) and GPU `.cubin` against pure FP32/FP64 NumPy math + `compute-sanitizer --tool memcheck` & `synccheck` (0 errors).
+2. **Level 0 (Operator)**: `tests/unit/` covering both CPU `cpu_cabi` `.so` (96-byte `KernCpuCtx`) and GPU `.cubin` against pure FP32/FP64 NumPy math + `compute-sanitizer --tool memcheck`, `synccheck`, and `racecheck` (0 errors).
 3. **Level 1 (Invariants)**: `tests/invariants/test_invariants.py` (`kern-edge test invariants --json`, exit code `0`, 0 failed, 0 skipped).
-4. **Level 2 (GSM8K Acceptance)**: `tests/e2e/run_eval.py --mode batch --dataset <gsm8k_dir_or_file> --chat --resume` at `--limit 200` (fast iteration) then `--limit 0` (full dataset sign-off against published HF/vLLM/SGLang reference scores; natively reads `.parquet`, `.jsonl`, or HF dataset directories), plus optional live server check (`--mode server`).
+4. **Level 2 (GSM8K Acceptance)**: `tests/e2e/run_eval.py --mode batch --dataset <gsm8k_dir_or_file> --chat --resume` at `--limit 200` (fast iteration) then `--limit 0` (full dataset sign-off against published model-card / technical-report reference scores; natively reads `.parquet`, `.jsonl`, or HF dataset directories), plus optional live server check (`--mode server`).
 5. **Two-Tier Optimization**:
-   - **Tier A (Macro Topology)**: Compare offload topologies (UVA vs DMA, KV placement, speculative width, RAM budget) with `kern-edge test logits` and `kern-edge bench --compare <cand> --abba-rounds 2`.
+   - **Tier A (Macro Topology)**: Compare offload topologies (UVA vs DMA, KV placement, speculative width, RAM budget) with `kern-edge test logits check` and `kern-edge bench --compare <cand> --abba-rounds 2`.
    - **Tier B (Micro Kernels)**: Tune hot GPU/CPU ops ranked by `scripts/emit_op_specs.py` (4-engine `op_specs.json`) using `kern-edge test span` and `kern-edge bench --compare`.
 
 ## Commits
