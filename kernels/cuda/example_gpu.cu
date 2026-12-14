@@ -12,7 +12,7 @@ struct EmbedArgs {
     uint32_t rows;
     uint32_t dim;
     uint32_t max_ctx;
-    uint32_t pad;
+    uint32_t num_seqs;
 };
 
 // Packed launch struct for `publish_layer` (1-block GPU->CPU doorbell publisher).

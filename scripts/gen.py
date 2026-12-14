@@ -11,156 +11,23 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
-import platform
-import shutil
 import subprocess
+import sys
+import tempfile
 from typing import Any
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
-    import tomli as tomllib  # type: ignore[no-redef]
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def load_toml(path: Path) -> dict[str, Any]:
-    return tomllib.loads(path.read_text(encoding="utf-8"))
-
-
-def detect_cuda_arch(gpu_index: int = 0) -> str:
-    env_arch = os.environ.get("KERN_EDGE_CUDA_ARCH", "").strip()
-    if env_arch:
-        return env_arch
-    try:
-        out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=compute_cap",
-                "--format=csv,noheader",
-                "-i",
-                str(gpu_index),
-            ],
-            text=True,
-            stderr=subprocess.PIPE,
-        ).strip()
-    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-        raise SystemExit(
-            f"Failed to auto-detect CUDA compute capability via `nvidia-smi` ({exc}); "
-            "pass `--arch sm_XX` or `--machine machine.toml`."
-        ) from exc
-
-    first = out.splitlines()[0].strip() if out else ""
-    if (
-        not first
-        or first.upper() in {"[N/A]", "N/A", "[NOT SUPPORTED]", "NOT SUPPORTED"}
-        or "." not in first
-    ):
-        raise SystemExit(
-            f"`nvidia-smi` returned unsupported compute capability `{first or '<empty>'}`; "
-            "pass `--arch sm_XX` or `--machine machine.toml`."
-        )
-    major, minor = first.split(".", 1)
-    return f"sm_{major}{minor}"
-
-
-def detect_cpu_isa() -> str:
-    env_isa = os.environ.get("KERN_EDGE_CPU_ISA", "").strip()
-    if env_isa:
-        return env_isa
-    arch = platform.machine().lower()
-    cpuinfo = Path("/proc/cpuinfo")
-    if not cpuinfo.is_file():
-        return "scalar"
-    text = cpuinfo.read_text(encoding="utf-8", errors="ignore")
-    if arch in {"x86_64", "amd64"}:
-        flags: set[str] = set()
-        for line in text.splitlines():
-            if line.startswith("flags") and ":" in line:
-                flags = set(line.split(":", 1)[1].split())
-                break
-        for tok, isa in (
-            ("avx512_bf16", "avx512_bf16"),
-            ("avx512_vnni", "avx512_vnni"),
-            ("avx512f", "avx512"),
-            ("avx_vnni", "avx_vnni"),
-            ("avx2", "avx2"),
-        ):
-            if tok == "avx512_bf16" and "amx_tile" in flags and "amx_bf16" in flags:
-                return "amx"
-            if tok in flags:
-                return isa
-        return "scalar"
-    if arch in {"aarch64", "arm64"}:
-        features: set[str] = set()
-        for line in text.splitlines():
-            if line.startswith("Features") and ":" in line:
-                features = set(line.split(":", 1)[1].split())
-                break
-        for tok, isa in (
-            ("sve2", "sve2"),
-            ("sve", "sve"),
-            ("i8mm", "i8mm"),
-            ("bf16", "bf16"),
-            ("asimd", "neon"),
-            ("neon", "neon"),
-        ):
-            if tok in features:
-                return isa
-        return "scalar"
-    return "scalar"
-
-
-def resolve_targets(
-    machine_path: Path | None,
-    arch_arg: str,
-    cpu_isa_arg: str,
-    model_cfg: dict[str, Any],
-) -> tuple[str, str]:
-    machine_cfg: dict[str, Any] = {}
-    if machine_path is not None:
-        if not machine_path.is_file():
-            raise SystemExit(f"Machine config not found: {machine_path}")
-        machine_cfg = load_toml(machine_path)
-    elif (ROOT / "machine.toml").is_file():
-        machine_cfg = load_toml(ROOT / "machine.toml")
-
-    targets = model_cfg.get("targets", {})
-    gpu_arch = (
-        arch_arg.strip()
-        or str(machine_cfg.get("gpu", {}).get("sm", "")).strip()
-        or str(targets.get("default_gpu_arch", "")).strip()
-        or detect_cuda_arch()
-    )
-    cpu_isa = (
-        cpu_isa_arg.strip()
-        or str(machine_cfg.get("host", {}).get("isa", "")).strip()
-        or str(targets.get("default_cpu_isa", "")).strip()
-        or detect_cpu_isa()
-    )
-    return gpu_arch, cpu_isa
-
-
-def find_kern_edge_bin(explicit: str) -> Path | None:
-    if explicit:
-        p = Path(explicit)
-        if not p.is_file():
-            raise SystemExit(f"`--kern-edge-bin` not found: {explicit}")
-        return p
-    env_bin = os.environ.get("KERN_EDGE_BIN", "").strip()
-    if env_bin:
-        p = Path(env_bin)
-        if p.is_file():
-            return p
-    found = shutil.which("kern-edge")
-    if found:
-        return Path(found)
-    sibling = ROOT.parent / "kern-edge" / "target" / "release" / "kern-edge"
-    if sibling.is_file():
-        return sibling
-    return None
+from _common import (  # noqa: E402
+    ROOT,
+    find_kern_edge_bin,
+    load_toml,
+    resolve_targets,
+    tomllib,
+)
 
 
 class ManifestBuilder:
@@ -233,7 +100,7 @@ def build_layer_calls(num_layers: int) -> list[dict[str, Any]]:
         {
             "label": "embed",
             "op": "embed_step",
-            "update_on": ["max_ctx"],
+            "update_on": ["max_ctx", "seqs"],
             "args": [
                 {"buf": "token_ids"},
                 {"buf": "position"},
@@ -341,9 +208,23 @@ def generate_starter_manifest(
             )
 
     model_name = str(model_cfg.get("model", {}).get("name", "example-model"))
-    num_layers = num_layers_override or int(profile_cfg.get("num_layers", 2))
+    if num_layers_override is not None:
+        if num_layers_override <= 0:
+            raise SystemExit(f"`--num-layers` must be a positive integer, got {num_layers_override}.")
+        num_layers = num_layers_override
+    else:
+        num_layers = int(profile_cfg.get("num_layers", 2))
+        if num_layers <= 0:
+            raise SystemExit(f"Profile `{profile_name}` has invalid num_layers={num_layers} (must be > 0).")
     dim = int(profile_cfg.get("dim", 1024))
+    max_seqs = int(profile_cfg.get("max_seqs", 1))
+    if max_seqs <= 0:
+        raise SystemExit(f"Profile `{profile_name}` has invalid max_seqs={max_seqs} (must be > 0).")
     max_tokens = int(profile_cfg.get("max_tokens", 64))
+    if max_tokens < max_seqs:
+        raise SystemExit(
+            f"Profile `{profile_name}` has max_tokens={max_tokens} < max_seqs={max_seqs}."
+        )
     max_context = int(profile_cfg.get("max_context", 8192))
 
     token_buckets = sorted({b for b in (1, 2, 4, 8, 16, 32, 64, max_tokens) if 1 <= b <= max_tokens})
@@ -396,6 +277,14 @@ def generate_starter_manifest(
             "role": "total_tokens",
             "graph_mode": "bucket",
             "buckets": token_buckets,
+        },
+    )
+    mb.add_var(
+        "seqs",
+        {
+            "max": max_seqs,
+            "role": "num_seqs",
+            "graph_mode": "update_node",
         },
     )
     mb.add_var(
@@ -548,7 +437,7 @@ def generate_starter_manifest(
                                         {"at": 40, "param": 5},
                                         {"at": 44, "param": 6},
                                         {"at": 48, "var": "max_ctx"},
-                                        {"at": 52, "u32": 0},
+                                        {"at": 52, "var": "seqs"},
                                     ],
                                 }
                             }
@@ -744,7 +633,7 @@ def generate_starter_manifest(
     mb.add_program(
         "prefill",
         {
-            "step": {"max_seqs": 1, "tokens_per_seq": "var"},
+            "step": {"max_seqs": max_seqs, "tokens_per_seq": "var"},
             "graph": True,
             "active_workers": ["cpu_worker"],
             "calls": step_calls,
@@ -753,7 +642,7 @@ def generate_starter_manifest(
     mb.add_program(
         "decode",
         {
-            "step": {"max_seqs": 1, "tokens_per_seq": 1},
+            "step": {"max_seqs": max_seqs, "tokens_per_seq": 1},
             "graph": True,
             "active_workers": ["cpu_worker"],
             "calls": step_calls,
@@ -762,11 +651,103 @@ def generate_starter_manifest(
     return mb.build()
 
 
-def rel_or_abs(path: Path) -> str:
+def rel_or_abs(path: Path, base: Path = ROOT) -> str:
     try:
-        return str(path.resolve().relative_to(ROOT.resolve()))
+        return str(path.resolve().relative_to(base.resolve()))
     except ValueError:
         return str(path.resolve())
+
+
+def _toml_key(key: str) -> str:
+    if key and all(ch.isalnum() or ch in {"_", "-"} for ch in key):
+        return key
+    return json.dumps(key)
+
+
+def _toml_scalar(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return repr(val)
+    if isinstance(val, str):
+        return json.dumps(val)
+    raise TypeError(f"Unsupported TOML scalar value in kern-edge.toml: {val!r}")
+
+
+def _render_kern_edge_toml(doc: dict[str, Any]) -> str:
+    lines = ["# Auto-generated/merged by scripts/gen.py --write-config (gitignored)."]
+    top_order = (
+        "default_target",
+        "gpu",
+        "machine",
+        "nvme_dir",
+        "kew_cache_dir",
+        "kew_cache",
+        "weights_dir",
+        "weights",
+        "tokenizer_dir",
+        "tokenizer",
+        "kernels_dir",
+        "kernels",
+        "ram_budget",
+    )
+    top_scalars = {k: v for k, v in doc.items() if k not in {"defaults", "targets"}}
+    emitted: set[str] = set()
+    for key in top_order:
+        if key in top_scalars:
+            lines.append(f"{_toml_key(key)} = {_toml_scalar(top_scalars[key])}")
+            emitted.add(key)
+    for key in sorted(top_scalars):
+        if key not in emitted:
+            lines.append(f"{_toml_key(key)} = {_toml_scalar(top_scalars[key])}")
+
+    target_order = (
+        "gpu",
+        "manifest",
+        "reference",
+        "kernels",
+        "kernels_dir",
+        "weights",
+        "weights_dir",
+        "draft_weights",
+        "tokenizer",
+        "tokenizer_dir",
+        "kew_cache",
+        "kew_cache_dir",
+        "machine",
+        "workload",
+        "nvme_dir",
+        "ram_budget",
+    )
+
+    def _emit_table(header: str, tbl: dict[str, Any]) -> None:
+        lines.append("")
+        lines.append(f"[{header}]")
+        done: set[str] = set()
+        for key in target_order:
+            if key in tbl:
+                lines.append(f"{_toml_key(key)} = {_toml_scalar(tbl[key])}")
+                done.add(key)
+        for key in sorted(tbl):
+            if key not in done:
+                lines.append(f"{_toml_key(key)} = {_toml_scalar(tbl[key])}")
+
+    defaults = doc.get("defaults")
+    if isinstance(defaults, dict) and defaults:
+        _emit_table("defaults", defaults)
+
+    targets = doc.get("targets", {})
+    if isinstance(targets, dict):
+        for tname in sorted(targets):
+            tcfg = targets[tname]
+            if isinstance(tcfg, dict):
+                _emit_table(f"targets.{_toml_key(tname)}", tcfg)
+
+    rendered = "\n".join(lines) + "\n"
+    tomllib.loads(rendered)
+    return rendered
 
 
 def write_kern_edge_toml(
@@ -776,34 +757,57 @@ def write_kern_edge_toml(
     profile_cfg: dict[str, Any],
     machine_path: Path | None,
     checkpoint: Path | None,
+    draft_weights: Path | None = None,
+    kew_cache: Path | None = None,
+    nvme_dir: Path | None = None,
+    cfg_path: Path | None = None,
 ) -> Path:
-    cfg_path = ROOT / "kern-edge.toml"
-    lines = [
-        "# Auto-generated by scripts/gen.py --write-config (gitignored).",
-        "gpu = 0",
-    ]
-    eff_machine = machine_path if (machine_path and machine_path.is_file()) else (
-        ROOT / "machine.toml" if (ROOT / "machine.toml").is_file() else None
-    )
-    if eff_machine is not None:
-        lines.append(f'machine = "{rel_or_abs(eff_machine)}"')
-    lines.append("")
-    lines.append(f"[targets.{profile_name}]")
-    lines.append(f'manifest = "{rel_or_abs(manifest_out)}"')
-    lines.append(f'reference = "{rel_or_abs(manifest_out)}"')
-    lines.append(f'kernels = "{rel_or_abs(kernels_dir)}"')
-    if checkpoint is not None:
-        lines.append(f'weights = "{rel_or_abs(checkpoint)}"')
-        lines.append(f'tokenizer = "{rel_or_abs(checkpoint)}"')
-    workload = str(profile_cfg.get("workload", "workloads/serve.toml"))
-    if (ROOT / workload).is_file():
-        lines.append(f'workload = "{workload}"')
+    target_cfg_path = cfg_path if cfg_path is not None else (ROOT / "kern-edge.toml")
+    base_dir = target_cfg_path.parent
+    doc: dict[str, Any] = load_toml(target_cfg_path) if target_cfg_path.is_file() else {}
 
+    doc.setdefault("gpu", 0)
     if profile_name != "default":
-        lines.insert(1, f'default_target = "{profile_name}"')
+        doc["default_target"] = profile_name
+    elif "default_target" in doc:
+        doc.pop("default_target", None)
 
-    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return cfg_path
+    if machine_path is not None and machine_path.is_file():
+        doc["machine"] = rel_or_abs(machine_path, base=base_dir)
+    elif "machine" not in doc and (ROOT / "machine.toml").is_file():
+        doc["machine"] = rel_or_abs(ROOT / "machine.toml", base=base_dir)
+
+    if nvme_dir is not None:
+        doc["nvme_dir"] = rel_or_abs(nvme_dir, base=base_dir)
+
+    targets = doc.setdefault("targets", {})
+    if not isinstance(targets, dict):
+        targets = {}
+        doc["targets"] = targets
+
+    existing_target = targets.get(profile_name)
+    tcfg: dict[str, Any] = dict(existing_target) if isinstance(existing_target, dict) else {}
+    tcfg["manifest"] = rel_or_abs(manifest_out, base=base_dir)
+    tcfg.setdefault("reference", rel_or_abs(manifest_out, base=base_dir))
+    tcfg.pop("kernels_dir", None)
+    tcfg["kernels"] = rel_or_abs(kernels_dir, base=base_dir)
+    if checkpoint is not None:
+        tcfg.pop("weights_dir", None)
+        tcfg.pop("tokenizer_dir", None)
+        tcfg["weights"] = rel_or_abs(checkpoint, base=base_dir)
+        tcfg["tokenizer"] = rel_or_abs(checkpoint, base=base_dir)
+    if draft_weights is not None:
+        tcfg["draft_weights"] = rel_or_abs(draft_weights, base=base_dir)
+    if kew_cache is not None:
+        tcfg.pop("kew_cache_dir", None)
+        tcfg["kew_cache"] = rel_or_abs(kew_cache, base=base_dir)
+    workload = str(profile_cfg.get("workload", "workloads/serve.toml"))
+    if "workload" not in tcfg and (ROOT / workload).is_file():
+        tcfg["workload"] = rel_or_abs(ROOT / workload, base=base_dir)
+
+    targets[profile_name] = tcfg
+    target_cfg_path.write_text(_render_kern_edge_toml(doc), encoding="utf-8")
+    return target_cfg_path
 
 
 def main() -> None:
@@ -813,13 +817,19 @@ def main() -> None:
     ap.add_argument("--arch", default="", help="Target CUDA SM architecture (e.g. sm_89)")
     ap.add_argument("--cpu-isa", default="", help="Target host CPU ISA tier (e.g. avx512_vnni)")
     ap.add_argument("--checkpoint", type=Path, default=None, help="Optional model checkpoint directory")
+    ap.add_argument("--draft-weights", type=Path, default=None, help="Optional draft model weights directory")
+    ap.add_argument("--kew-cache", type=Path, default=None, help="Optional local .kew cache directory")
+    ap.add_argument("--nvme-dir", type=Path, default=None, help="Optional NVMe spill scratch directory")
     ap.add_argument("--num-layers", type=int, default=None, help="Override layer count from profile")
     ap.add_argument("--build-index", type=Path, default=None, help="Optional explicit build_index.json path")
-    ap.add_argument("--write-config", action="store_true", help="Write local gitignored kern-edge.toml")
+    ap.add_argument("--write-config", action="store_true", help="Write/merge local gitignored kern-edge.toml")
     ap.add_argument("--out", type=Path, default=None, help="Output manifest JSON path")
     ap.add_argument("--no-verify", action="store_true", help="Skip running `kern-edge verify --json`")
     ap.add_argument("--kern-edge-bin", default="", help="Optional path to `kern-edge` binary")
     args = ap.parse_args()
+
+    if args.num_layers is not None and args.num_layers <= 0:
+        raise SystemExit(f"`--num-layers` must be a positive integer, got {args.num_layers}.")
 
     model_cfg = load_toml(ROOT / "model.toml")
     profiles = model_cfg.get("profiles", {})
@@ -828,7 +838,12 @@ def main() -> None:
         raise SystemExit(f"Unknown profile `{args.profile}` in model.toml (available: {avail}).")
     profile_cfg = profiles[args.profile]
 
-    gpu_arch, cpu_isa = resolve_targets(args.machine, args.arch, args.cpu_isa, model_cfg)
+    gpu_arch, cpu_isa = resolve_targets(
+        machine_path=args.machine,
+        arch_arg=args.arch,
+        cpu_isa_arg=args.cpu_isa,
+        model_cfg=model_cfg,
+    )
     target_triple = f"{gpu_arch}-{cpu_isa}"
 
     index_path = args.build_index or (ROOT / "build" / target_triple / "build_index.json")
@@ -860,6 +875,9 @@ def main() -> None:
             profile_cfg=profile_cfg,
             machine_path=args.machine,
             checkpoint=args.checkpoint,
+            draft_weights=args.draft_weights,
+            kew_cache=args.kew_cache,
+            nvme_dir=args.nvme_dir,
         )
         print(f"Wrote config:   {rel_or_abs(cfg_path)}")
 
@@ -870,11 +888,29 @@ def main() -> None:
                 "Could not locate `kern-edge` binary to verify manifest "
                 "(pass `--kern-edge-bin`, set `KERN_EDGE_BIN`, add to `PATH`, or pass `--no-verify`)."
             )
-        cmd = [str(kern_edge), "verify", str(out_path), "--kernels", str(kernels_dir), "--json"]
-        eff_machine = args.machine if (args.machine and args.machine.is_file()) else None
+        eff_machine = (
+            args.machine.resolve()
+            if (args.machine is not None and args.machine.is_file())
+            else ((ROOT / "machine.toml").resolve() if (ROOT / "machine.toml").is_file() else None)
+        )
+        cmd = [
+            str(kern_edge),
+            "verify",
+            str(out_path.resolve()),
+            "--kernels",
+            str(kernels_dir.resolve()),
+            "--json",
+        ]
         if eff_machine is not None:
             cmd.extend(["--machine", str(eff_machine)])
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if args.checkpoint is not None:
+            cmd.extend(["--weights", str(args.checkpoint.resolve())])
+        if args.draft_weights is not None:
+            cmd.extend(["--draft-weights", str(args.draft_weights.resolve())])
+        if args.kew_cache is not None:
+            cmd.extend(["--kew-cache", str(args.kew_cache.resolve())])
+        with tempfile.TemporaryDirectory(prefix="kern-edge-verify-") as tmpdir:
+            proc = subprocess.run(cmd, cwd=tmpdir, capture_output=True, text=True)
         if proc.returncode != 0:
             raise SystemExit(f"`kern-edge verify` failed:\n{proc.stdout}\n{proc.stderr}")
         print(f"Verified:       {proc.stdout.strip()}")

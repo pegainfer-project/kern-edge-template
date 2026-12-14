@@ -21,201 +21,25 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import subprocess
 import sys
 from typing import Any
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
-    import tomli as tomllib  # type: ignore[no-redef]
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-ROOT = Path(__file__).resolve().parents[1]
-
-SUPPORTED_CPU_ISAS = {
-    "scalar",
-    "avx2",
-    "avx_vnni",
-    "avx512",
-    "avx512_vnni",
-    "avx512_bf16",
-    "amx",
-    "neon",
-    "bf16",
-    "i8mm",
-    "sve",
-    "sve2",
-}
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    return sha256_bytes(path.read_bytes())
-
-
-def load_toml(path: Path) -> dict[str, Any]:
-    return tomllib.loads(path.read_text(encoding="utf-8"))
-
-
-def detect_cuda_arch(gpu_index: int) -> str:
-    env_arch = os.environ.get("KERN_EDGE_CUDA_ARCH", "").strip()
-    if env_arch:
-        return env_arch
-    try:
-        out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=compute_cap",
-                "--format=csv,noheader",
-                "-i",
-                str(gpu_index),
-            ],
-            text=True,
-            stderr=subprocess.PIPE,
-        ).strip()
-    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-        raise SystemExit(
-            f"Failed to auto-detect CUDA compute capability for GPU {gpu_index} via `nvidia-smi` ({exc}); "
-            "pass `--arch sm_XX`, `--machine machine.toml`, or set `KERN_EDGE_CUDA_ARCH=sm_XX`."
-        ) from exc
-
-    first = out.splitlines()[0].strip() if out else ""
-    if (
-        not first
-        or first.upper() in {"[N/A]", "N/A", "[NOT SUPPORTED]", "NOT SUPPORTED"}
-        or "." not in first
-    ):
-        raise SystemExit(
-            f"`nvidia-smi` returned unsupported compute capability `{first or '<empty>'}` for GPU {gpu_index} "
-            "(common on Tegra/UMA hosts); pass `--arch sm_XX`, `--machine machine.toml`, "
-            "or set `KERN_EDGE_CUDA_ARCH=sm_XX`."
-        )
-    major, minor = first.split(".", 1)
-    if not (major.isdigit() and minor.isdigit()):
-        raise SystemExit(
-            f"Could not parse compute capability `{first}` from `nvidia-smi` for GPU {gpu_index}; "
-            "pass `--arch sm_XX` or set `KERN_EDGE_CUDA_ARCH=sm_XX`."
-        )
-    return f"sm_{major}{minor}"
-
-
-def detect_cpu_isa() -> str:
-    env_isa = os.environ.get("KERN_EDGE_CPU_ISA", "").strip()
-    if env_isa:
-        return env_isa
-
-    arch = platform.machine().lower()
-    cpuinfo_path = Path("/proc/cpuinfo")
-    if not cpuinfo_path.is_file():
-        return "scalar"
-    text = cpuinfo_path.read_text(encoding="utf-8", errors="ignore")
-
-    if arch in {"x86_64", "amd64"}:
-        flags: set[str] = set()
-        for line in text.splitlines():
-            if line.startswith("flags") and ":" in line:
-                flags = set(line.split(":", 1)[1].split())
-                break
-        if "amx_tile" in flags and "amx_bf16" in flags:
-            return "amx"
-        if "avx512_bf16" in flags:
-            return "avx512_bf16"
-        if "avx512_vnni" in flags:
-            return "avx512_vnni"
-        if "avx512f" in flags:
-            return "avx512"
-        if "avx_vnni" in flags:
-            return "avx_vnni"
-        if "avx2" in flags:
-            return "avx2"
-        return "scalar"
-
-    if arch in {"aarch64", "arm64"}:
-        features: set[str] = set()
-        for line in text.splitlines():
-            if line.startswith("Features") and ":" in line:
-                features = set(line.split(":", 1)[1].split())
-                break
-        if "sve2" in features:
-            return "sve2"
-        if "sve" in features:
-            return "sve"
-        if "i8mm" in features:
-            return "i8mm"
-        if "bf16" in features:
-            return "bf16"
-        if "asimd" in features or "neon" in features:
-            return "neon"
-        return "scalar"
-
-    return "scalar"
-
-
-def resolve_targets(
-    machine_path: Path | None,
-    arch_arg: str,
-    cpu_isa_arg: str,
-    gpu_index: int,
-) -> tuple[str, str]:
-    machine_cfg: dict[str, Any] = {}
-    if machine_path is not None:
-        if not machine_path.is_file():
-            raise SystemExit(f"Machine config not found: {machine_path}")
-        machine_cfg = load_toml(machine_path)
-    elif (ROOT / "machine.toml").is_file():
-        machine_cfg = load_toml(ROOT / "machine.toml")
-
-    model_targets: dict[str, Any] = {}
-    model_toml = ROOT / "model.toml"
-    if model_toml.is_file():
-        model_targets = load_toml(model_toml).get("targets", {})
-
-    gpu_arch = (
-        arch_arg.strip()
-        or str(machine_cfg.get("gpu", {}).get("sm", "")).strip()
-        or str(model_targets.get("default_gpu_arch", "")).strip()
-        or detect_cuda_arch(gpu_index)
-    )
-    cpu_isa = (
-        cpu_isa_arg.strip()
-        or str(machine_cfg.get("host", {}).get("isa", "")).strip()
-        or str(model_targets.get("default_cpu_isa", "")).strip()
-        or detect_cpu_isa()
-    )
-
-    if cpu_isa not in SUPPORTED_CPU_ISAS:
-        raise SystemExit(
-            f"Unsupported CPU ISA `{cpu_isa}` (expected one of: {', '.join(sorted(SUPPORTED_CPU_ISAS))})."
-        )
-    return gpu_arch, cpu_isa
-
-
-def resolve_include_dir(explicit: str) -> Path:
-    candidates: list[Path] = []
-    if explicit:
-        candidates.append(Path(explicit))
-    env_inc = os.environ.get("KERN_EDGE_INCLUDE", "").strip()
-    if env_inc:
-        candidates.append(Path(env_inc))
-    candidates.append(ROOT / "include")
-    candidates.append(ROOT.parent / "kern-edge" / "include")
-
-    for cand in candidates:
-        hdr = cand / "kern_edge_cpu_abi.h"
-        if hdr.is_file():
-            return cand.resolve()
-
-    searched = ", ".join(str(c) for c in candidates)
-    raise SystemExit(
-        f"Could not locate `kern_edge_cpu_abi.h` (searched: {searched}). "
-        "Pass `--include-dir <path>` or set `KERN_EDGE_INCLUDE`."
-    )
+from _common import (  # noqa: E402
+    ROOT,
+    check_git_submodule,
+    find_include_dir,
+    load_toml,
+    resolve_targets,
+    sha256_file,
+    tomllib,
+)
 
 
 def verify_abi_header(include_dir: Path, expected_abi: int) -> None:
@@ -259,16 +83,9 @@ def check_upstreams(cfg: dict[str, Any]) -> None:
         rel = info.get("path")
         if not rev or not rel:
             continue
-        repo = ROOT / rel
-        if not repo.exists():
-            raise SystemExit(f"Missing upstream submodule `{name}` at `{rel}`.")
-        actual = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=repo, text=True
-        ).strip()
-        if actual != rev:
-            raise SystemExit(
-                f"Upstream `{name}` revision mismatch: expected {rev}, got {actual}."
-            )
+        err = check_git_submodule(ROOT / str(rel), str(rev), str(name))
+        if err:
+            raise SystemExit(err)
 
 
 def input_fingerprint(
@@ -276,24 +93,53 @@ def input_fingerprint(
     source_path: Path,
     cmd: list[str],
     extra_files: list[Path],
+    extra_meta: list[str] | None = None,
+    include_dirs: list[Path] | None = None,
 ) -> str:
     h = hashlib.sha256()
     h.update(target_tag.encode("utf-8"))
+    h.update(b"\0")
     h.update("\0".join(cmd).encode("utf-8"))
+    h.update(b"\0")
+    if extra_meta:
+        h.update("\0".join(extra_meta).encode("utf-8"))
+        h.update(b"\0")
     h.update(source_path.read_bytes())
+
+    seen_files: set[Path] = set()
     for p in sorted(set(extra_files)):
         if p.is_file():
-            h.update(str(p).encode("utf-8"))
-            h.update(p.read_bytes())
+            rp = p.resolve()
+            if rp not in seen_files:
+                seen_files.add(rp)
+                h.update(str(rp).encode("utf-8"))
+                h.update(b"\0")
+                h.update(rp.read_bytes())
+
+    scan_dirs: list[Path] = []
     kernels_dir = ROOT / "kernels"
     if kernels_dir.is_dir():
-        for hdr in sorted(
-            list(kernels_dir.rglob("*.h"))
-            + list(kernels_dir.rglob("*.hpp"))
-            + list(kernels_dir.rglob("*.cuh"))
-        ):
-            h.update(str(hdr.relative_to(ROOT)).encode("utf-8"))
-            h.update(hdr.read_bytes())
+        scan_dirs.append(kernels_dir)
+    for inc_dir in include_dirs or []:
+        if inc_dir.is_dir():
+            scan_dirs.append(inc_dir)
+
+    header_files: list[Path] = []
+    for base in scan_dirs:
+        for pat in ("*.h", "*.hpp", "*.hh", "*.hxx", "*.cuh"):
+            header_files.extend(p for p in base.rglob(pat) if p.is_file())
+
+    for hdr in sorted({p.resolve() for p in header_files}):
+        if hdr in seen_files:
+            continue
+        seen_files.add(hdr)
+        try:
+            label = str(hdr.relative_to(ROOT.resolve()))
+        except ValueError:
+            label = str(hdr)
+        h.update(label.encode("utf-8"))
+        h.update(b"\0")
+        h.update(hdr.read_bytes())
     return h.hexdigest()
 
 
@@ -439,8 +285,12 @@ def build_cuda_module(
         flags.append(f"-D{define}")
 
     inc_flags: list[str] = []
+    spec_inc_dirs: list[Path] = []
     for inc in spec.get("includes", []):
-        inc_flags.append(f"-I{inc}")
+        inc_s = str(inc)
+        inc_flags.append(f"-I{inc_s}")
+        inc_p = Path(inc_s)
+        spec_inc_dirs.append(inc_p if inc_p.is_absolute() else (ROOT / inc_p))
 
     out_ptx = build_dir / f"{name}.ptx"
     out_cubin = build_dir / f"{name}.cubin"
@@ -463,9 +313,9 @@ def build_cuda_module(
     i = 0
     while i < len(flags):
         fl = flags[i]
-        if fl in ("-lineinfo", "-G") or fl.startswith(("-O", "--maxrregcount", "-maxrregcount")):
+        if fl in ("-lineinfo", "-G") or fl.startswith(("-O", "-maxrregcount=", "--maxrregcount=")):
             asm_flags.append(fl)
-        elif fl in ("-Xptxas", "--ptxas-options") and i + 1 < len(flags):
+        elif fl in ("-maxrregcount", "--maxrregcount", "-Xptxas", "--ptxas-options") and i + 1 < len(flags):
             asm_flags.extend([fl, flags[i + 1]])
             i += 1
         elif fl.startswith(("-Xptxas=", "--ptxas-options=")):
@@ -483,7 +333,18 @@ def build_cuda_module(
         str(out_ptx.relative_to(ROOT)),
     ]
 
-    fp = input_fingerprint(f"cuda:{arch}", src_path, ptx_cmd + cubin_cmd, [])
+    declared_entries = [str(e) for e in spec.get("entries", [])]
+    forbidden_sass = [str(p) for p in cuda_flags_cfg.get("forbidden_sass", {}).get(arch, [])]
+    forbidden_sass.extend(str(p) for p in spec.get("forbidden_sass", []))
+
+    fp = input_fingerprint(
+        f"cuda:{arch}",
+        src_path,
+        ptx_cmd + cubin_cmd,
+        [],
+        extra_meta=["entries:", *declared_entries, "forbidden_sass:", *forbidden_sass],
+        include_dirs=spec_inc_dirs,
+    )
     prev = prev_index.get(name)
     if (
         not force
@@ -521,7 +382,6 @@ def build_cuda_module(
         raise RuntimeError(f"nvcc -cubin failed for `{name}`:\n{proc2.stdout}\n{proc2.stderr}")
 
     resources = inspect_cubin(out_cubin, cuobjdump)
-    declared_entries = list(spec.get("entries", []))
     missing_entries = [e for e in declared_entries if e not in resources]
     if missing_entries:
         raise RuntimeError(
@@ -529,8 +389,6 @@ def build_cuda_module(
             f"{', '.join(missing_entries)} (found: {', '.join(sorted(resources))})"
         )
 
-    forbidden_sass = list(cuda_flags_cfg.get("forbidden_sass", {}).get(arch, []))
-    forbidden_sass.extend(spec.get("forbidden_sass", []))
     check_forbidden_sass(out_cubin, cuobjdump, forbidden_sass, name, arch)
 
     digest = sha256_file(out_cubin)
@@ -588,8 +446,12 @@ def build_cpu_module(
         flags.append(f"-D{define}")
 
     inc_flags = [f"-I{include_dir}"]
+    spec_inc_dirs: list[Path] = []
     for inc in spec.get("includes", []):
-        inc_flags.append(f"-I{inc}")
+        inc_s = str(inc)
+        inc_flags.append(f"-I{inc_s}")
+        inc_p = Path(inc_s)
+        spec_inc_dirs.append(inc_p if inc_p.is_absolute() else (ROOT / inc_p))
 
     out_so = build_dir / f"{name}.so"
     staged_path = artifacts_dir / f"{name}.so"
@@ -603,8 +465,19 @@ def build_cpu_module(
         str(out_so.relative_to(ROOT)),
     ]
 
+    declared_entries = [str(e) for e in spec.get("entries", [])]
+    forbidden_isa = [str(p) for p in cpu_flags_cfg.get("forbidden_isa", {}).get(cpu_isa, [])]
+    forbidden_isa.extend(str(p) for p in spec.get("forbidden_isa", []))
+
     abi_header = include_dir / "kern_edge_cpu_abi.h"
-    fp = input_fingerprint(f"cpu:{cpu_isa}", src_path, cmd, [abi_header])
+    fp = input_fingerprint(
+        f"cpu:{cpu_isa}",
+        src_path,
+        cmd,
+        [abi_header],
+        extra_meta=["entries:", *declared_entries, "forbidden_isa:", *forbidden_isa],
+        include_dirs=spec_inc_dirs,
+    )
     prev = prev_index.get(name)
     if (
         not force
@@ -622,11 +495,8 @@ def build_cpu_module(
     if proc.returncode != 0:
         raise RuntimeError(f"{compiler} failed for `{name}`:\n{proc.stdout}\n{proc.stderr}")
 
-    declared_entries = list(spec.get("entries", []))
     exported = check_cpu_symbols(out_so, nm, declared_entries, name)
 
-    forbidden_isa = list(cpu_flags_cfg.get("forbidden_isa", {}).get(cpu_isa, []))
-    forbidden_isa.extend(spec.get("forbidden_isa", []))
     check_forbidden_cpu_isa(out_so, objdump, forbidden_isa, name, cpu_isa)
 
     digest = sha256_file(out_so)
@@ -655,9 +525,16 @@ def expected_sha(spec: dict[str, Any], key: str) -> str:
     return str(raw or "")
 
 
-def pin_hashes(modules: dict[str, dict[str, Any]], gpu_arch: str, cpu_isa: str) -> None:
-    path = ROOT / "kernels.toml"
+def pin_hashes(
+    modules: dict[str, dict[str, Any]],
+    gpu_arch: str,
+    cpu_isa: str,
+    kernels_toml_path: Path | None = None,
+) -> None:
+    path = kernels_toml_path if kernels_toml_path is not None else (ROOT / "kernels.toml")
     text = path.read_text(encoding="utf-8")
+    expected_updates: list[tuple[str, str, str, str]] = []
+
     for name, rec in modules.items():
         if rec.get("target") == "cubin":
             section = "cuda_kernels"
@@ -668,33 +545,87 @@ def pin_hashes(modules: dict[str, dict[str, Any]], gpu_arch: str, cpu_isa: str) 
         else:
             continue
         digest = rec["sha256"]
-        hdr = rf'(\[{section}\.["\']?{re.escape(name)}["\']?\][^\[]*?\n[ \t]*)'
-        pat_key = re.compile(
-            rf'{hdr}(sha256\s*=\s*\{{[^}}]*?\b{re.escape(key)}\s*=\s*")[^"]*(")',
-            re.DOTALL,
+        name_pat = rf'(?:{re.escape(name)}|"{re.escape(name)}"|\'{re.escape(name)}\')'
+        key_pat = rf'(?:"{re.escape(key)}"|\'{re.escape(key)}\'|\b{re.escape(key)}\b)'
+
+        # 1. Handle explicit `[section.<name>.sha256]` subtable if present.
+        sub_pat = re.compile(
+            rf'(^[ \t]*\[{section}\.{name_pat}\.sha256\][^\n]*\n)(.*?)(?=^[ \t]*\[|\Z)',
+            re.MULTILINE | re.DOTALL,
         )
-        new_text, count = pat_key.subn(rf"\g<1>\g<2>{digest}\g<3>", text, count=1)
-        if count:
-            text = new_text
+        sub_m = sub_pat.search(text)
+        if sub_m:
+            header, body = sub_m.group(1), sub_m.group(2)
+            pat_sub_key = re.compile(
+                rf'^([ \t]*{key_pat}[ \t]*=[ \t]*)(?:"[^"]*"|\'[^\']*\')',
+                re.MULTILINE,
+            )
+            new_body, count = pat_sub_key.subn(rf'\g<1>"{digest}"', body, count=1)
+            if not count:
+                prefix = body if (not body or body.endswith("\n")) else body + "\n"
+                new_body = f'{prefix}{key} = "{digest}"\n'
+            text = text[: sub_m.start()] + header + new_body + text[sub_m.end() :]
+            expected_updates.append((section, name, key, digest))
             continue
+
+        # 2. Otherwise update inline table, scalar, or append inside `[section.<name>]`.
+        sec_pat = re.compile(
+            rf'(^[ \t]*\[{section}\.{name_pat}\][^\n]*\n)(.*?)(?=^[ \t]*\[|\Z)',
+            re.MULTILINE | re.DOTALL,
+        )
+        sec_m = sec_pat.search(text)
+        if not sec_m:
+            raise RuntimeError(
+                f"Cannot pin SHA-256 for [{section}.{name}] in {path}: "
+                "expected an explicit `[section.name]` table header (inline table syntax is not supported for `--pin`)."
+            )
+        header, body = sec_m.group(1), sec_m.group(2)
+
         pat_table = re.compile(
-            rf"{hdr}(sha256\s*=\s*\{{)([^}}]*?)(\s*\}})",
-            re.DOTALL,
+            r"(^[ \t]*sha256[ \t]*=[ \t]*\{)([^}]*?)(\})",
+            re.MULTILINE | re.DOTALL,
         )
-        m = pat_table.search(text)
-        if m:
-            inner = m.group(3).strip().rstrip(",")
-            sep = ", " if inner else ""
-            repl = f'{m.group(1)}{m.group(2)} {inner}{sep}{key} = "{digest}" }}'
-            text = text[: m.start()] + repl + text[m.end() :]
-            continue
-        pat_scalar = re.compile(rf'{hdr}(sha256\s*=\s*")[^"]*(")', re.DOTALL)
-        new_text, count = pat_scalar.subn(rf"\g<1>\g<2>{digest}\g<3>", text, count=1)
-        if count:
-            text = new_text
-            continue
-        pat_hdr = re.compile(rf'(\[{section}\.["\']?{re.escape(name)}["\']?\]\n)')
-        text = pat_hdr.sub(rf'\g<1>sha256 = {{ {key} = "{digest}" }}\n', text, count=1)
+        tm = pat_table.search(body)
+        if tm:
+            inner = tm.group(2)
+            pat_inline_key = re.compile(
+                rf'(^|[\s,])({key_pat}[ \t]*=[ \t]*)(?:"[^"]*"|\'[^\']*\')',
+            )
+            new_inner, count = pat_inline_key.subn(rf'\g<1>\g<2>"{digest}"', inner, count=1)
+            if count:
+                repl = f"{tm.group(1)}{new_inner}{tm.group(3)}"
+            else:
+                inner_s = inner.strip().rstrip(",")
+                sep = ", " if inner_s else ""
+                repl = f'{tm.group(1)} {inner_s}{sep}{key} = "{digest}" }}'
+            new_body = body[: tm.start()] + repl + body[tm.end() :]
+        else:
+            pat_scalar = re.compile(
+                r'^([ \t]*sha256[ \t]*=[ \t]*)(?:"[^"]*"|\'[^\']*\')',
+                re.MULTILINE,
+            )
+            new_body, count = pat_scalar.subn(rf'\g<1>"{digest}"', body, count=1)
+            if not count:
+                prefix = body if (not body or body.endswith("\n")) else body + "\n"
+                new_body = f'{prefix}sha256 = {{ {key} = "{digest}" }}\n'
+
+        text = text[: sec_m.start()] + header + new_body + text[sec_m.end() :]
+        expected_updates.append((section, name, key, digest))
+
+    try:
+        parsed = tomllib.loads(text)
+    except Exception as exc:
+        raise RuntimeError(f"pin_hashes produced invalid TOML for {path}: {exc}") from exc
+
+    for section, name, key, digest in expected_updates:
+        got_spec = parsed.get(section, {}).get(name, {})
+        got_sha = expected_sha(got_spec, key)
+        if got_sha != digest:
+            raise RuntimeError(
+                f"pin_hashes round-trip mismatch for [{section}.{name}] ({key}): "
+                f"expected {digest}, got {got_sha!r}"
+            )
+
     path.write_text(text, encoding="utf-8")
 
 
@@ -727,6 +658,11 @@ def main() -> None:
 
     cuda_specs: dict[str, Any] = dict(cfg.get("cuda_kernels", {}))
     cpu_specs: dict[str, Any] = dict(cfg.get("cpu_kernels", {}))
+    name_overlap = sorted(set(cuda_specs) & set(cpu_specs))
+    if name_overlap:
+        raise SystemExit(
+            f"Module name(s) declared in both [cuda_kernels] and [cpu_kernels]: {', '.join(name_overlap)}"
+        )
 
     if args.only:
         known = set(cuda_specs) | set(cpu_specs)
@@ -747,7 +683,8 @@ def main() -> None:
     include_dir: Path | None = None
     cc = cxx = nm = objdump = ""
     if cpu_specs:
-        include_dir = resolve_include_dir(args.include_dir)
+        include_dir = find_include_dir(args.include_dir, required=True)
+        assert include_dir is not None
         verify_abi_header(include_dir, int(toolchain.get("abi_version", 1)))
         cc = args.cc or str(toolchain.get("cc") or "") or find_tool("gcc", "CC")
         cxx = args.cxx or str(toolchain.get("cxx") or "") or find_tool("g++", "CXX")
@@ -767,6 +704,7 @@ def main() -> None:
     )
 
     modules: dict[str, dict[str, Any]] = dict(prev_index) if args.only else {}
+    built_modules: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         futs = []
         for name, spec in cuda_specs.items():
@@ -808,6 +746,7 @@ def main() -> None:
         for fut in futs:
             mod_name, rec = fut.result()
             modules[mod_name] = rec
+            built_modules[mod_name] = rec
 
     if not args.only:
         active = {rec["artifact_filename"] for rec in modules.values() if "artifact_filename" in rec}
@@ -816,23 +755,37 @@ def main() -> None:
                 stale.unlink(missing_ok=True)
 
     if args.verify_sha:
-        for name, spec in cfg.get("cuda_kernels", {}).items():
+        for name, spec in cuda_specs.items():
+            if name not in modules:
+                continue
             want = expected_sha(spec, gpu_arch)
-            if want and name in modules and modules[name]["sha256"] != want:
+            if not want:
+                raise SystemExit(
+                    f"Missing SHA-256 pin for CUDA module `{name}` ({gpu_arch}) in kernels.toml "
+                    "(run `scripts/build.py --pin` to record pins)."
+                )
+            if modules[name]["sha256"] != want:
                 raise SystemExit(
                     f"SHA-256 mismatch for CUDA module `{name}` ({gpu_arch}): "
                     f"expected {want}, got {modules[name]['sha256']}"
                 )
-        for name, spec in cfg.get("cpu_kernels", {}).items():
+        for name, spec in cpu_specs.items():
+            if name not in modules:
+                continue
             want = expected_sha(spec, cpu_isa)
-            if want and name in modules and modules[name]["sha256"] != want:
+            if not want:
+                raise SystemExit(
+                    f"Missing SHA-256 pin for CPU module `{name}` ({cpu_isa}) in kernels.toml "
+                    "(run `scripts/build.py --pin` to record pins)."
+                )
+            if modules[name]["sha256"] != want:
                 raise SystemExit(
                     f"SHA-256 mismatch for CPU module `{name}` ({cpu_isa}): "
                     f"expected {want}, got {modules[name]['sha256']}"
                 )
 
     if args.pin:
-        pin_hashes(modules, gpu_arch, cpu_isa)
+        pin_hashes(built_modules, gpu_arch, cpu_isa)
 
     index_doc = {
         "schema_version": 1,
