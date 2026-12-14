@@ -4,6 +4,7 @@ build/
 artifacts/
 out/
 workbench/
+results/*.jsonl
 
 # Machine-local configuration & caches
 kern-edge.toml
@@ -27,3 +28,4 @@ __pycache__/
 *.pyc
 .venv/
 .pytest_cache/
+uv.lock

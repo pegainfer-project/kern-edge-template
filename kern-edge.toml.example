@@ -8,9 +8,9 @@ nvme_dir = "/path/to/nvme/kern-edge-spill"
 # ram_budget = "64G"
 
 [targets.default]
-manifest = "artifacts/manifests/sm_89-avx512_vnni/default.json"
-reference = "artifacts/manifests/sm_89-avx512_vnni/default.json"
-kernels = "artifacts/kernels/sm_89-avx512_vnni"
+manifest = "artifacts/manifests/<gpu_arch>-<cpu_isa>/default.json"
+reference = "artifacts/manifests/<gpu_arch>-<cpu_isa>/default.json"
+kernels = "artifacts/kernels/<gpu_arch>-<cpu_isa>"
 weights = "/path/to/model-weights"
 draft_weights = "/path/to/draft-weights"
 tokenizer = "/path/to/model-weights"

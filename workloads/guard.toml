@@ -1,5 +1,13 @@
-# Guard `kern-edge bench` workload covering secondary shapes and context buckets.
-# Used during Tier A and Tier B optimization to detect regressions outside serve.toml.
+# Guard `kern-edge bench` workload protecting boundary shapes and extreme context lengths.
+# Used during Tier A and Tier B optimization to catch regressions outside `serve.toml`.
+#
+# When specializing for a real edge model, keep `guard.toml` strictly non-speculative
+# (`phase = "prefill"` / `"decode"`, `rows = 1` for decode) so it remains compatible with
+# both Stage 1 (`default`) and Stage 2 (`spec_decode`) profiles:
+#   - Short single-chunk prefill (e.g. 256) guarding launch overhead on short turns.
+#   - Short `M = 1` decode (e.g. 1K) guarding dense/short-context attention paths.
+#   - Long `M = 1` decode (e.g. 128K when supported) + full native `max_context` `M = 1` ceiling
+#     guarding dual-tier VRAM/DRAM KV paging and sparse-indexer tail latency.
 
 [[scenarios]]
 name = "guard_prefill_8"

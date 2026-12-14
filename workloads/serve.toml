@@ -1,6 +1,19 @@
-# Primary `kern-edge bench` workload profile.
+# Primary `kern-edge bench` workload profile (weighted throughput/latency optimization objective).
 # Schema strictly matches `crates/kern-edge-cli/src/cmd_bench.rs` (`[[scenarios]]`).
-# Replace weights and shapes to match your deployment traffic distribution.
+#
+# Starter shapes below stay small so the 2-layer zero-weight template skeleton runs out of the box.
+# When specializing for a real edge model (single-user / small-batch + full-range long context),
+# derive scenarios parametrically from `model.toml` (`max_tokens`, `max_context`, `max_seqs`, `spec_tokens`):
+#   - Prefill (~25% weight): short turn (e.g. 1K) + chunked/RAG prompt (e.g. min(4096, max_tokens)).
+#   - Everyday decode / `spec_decode` (~40% weight): `seqs = 1` short & medium contexts (e.g. 4K, 32K);
+#     use `phase = "spec_decode", rows = spec_tokens` when the target profile enables speculative decoding.
+#   - Long to max-context tail (~35% weight): span up to native `max_context` (e.g. 128K + `max_context`)
+#     so KV-cache quantization, sparse indexers, and VRAM/DRAM tiering earn direct score credit.
+#   - Optional multi-subagent concurrency: when `max_seqs >= 2`, add a `seqs = min(4, max_seqs)`
+#     medium-context scenario (~10-15% weight, e.g. 16K-32K) so full-VRAM / dense / UMA models
+#     earn direct score credit for batched subagent decode (offloaded MoE models typically keep
+#     `max_seqs = 1..2` and rely on `kern-edge-pool` admission clamping, Radix prefix sharing,
+#     and time-slicing to serve 4-5 concurrent subagents without expert-union avalanche).
 
 [[scenarios]]
 name = "prefill_short"
