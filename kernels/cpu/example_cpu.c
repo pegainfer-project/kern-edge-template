@@ -63,6 +63,10 @@ uint32_t kern_edge_cpu_abi_version(void) {
     return KERN_EDGE_CPU_ABI_VERSION;
 }
 
+uint32_t kern_cpu_example_op__abi_args_size(void) {
+    return (uint32_t)sizeof(ExampleCpuArgs);
+}
+
 int32_t kern_cpu_example_op(const uint8_t* args_pack, uint32_t args_size, const KernCpuCtx* ctx) {
     if (args_pack == NULL || ctx == NULL) {
         return -1;

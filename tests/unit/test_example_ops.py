@@ -2,8 +2,9 @@
 """L0 operator unit tests for the starter dual-engine kernels.
 
 Exercises:
-  1. `example_cpu.so` on pure CPU via the 96-byte `KernCpuCtx` C-ABI harness
-     (multi-worker `parallel_steal` + 64B-aligned `thread_scratch` + negative ABI checks).
+  1. `example_cpu.so` on pure CPU via the 112-byte `KernCpuCtx` C-ABI harness
+     (multi-worker `parallel_steal` + 64B-aligned `thread_scratch` + NUMA callbacks
+     + optional `__abi_args_size` hook + negative ABI checks).
   2. `example_gpu.cubin` on GPU via pure-Python `ctypes` `CudaDriver`
      (`init_ram_weights`, `embed_step`, `publish_layer`, `shared_branch`, `combine_layer`, `copy_output`).
 """
@@ -15,33 +16,63 @@ import ctypes
 from pathlib import Path
 import struct
 import sys
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from _common import resolve_targets  # noqa: E402
-from harness import CpuAbiRunner, CudaDriver, run_compute_sanitizer  # noqa: E402
+from harness import (  # noqa: E402
+    CpuAbiRunner,
+    CudaDriver,
+    KernCpuCtx,
+    TASK_FN_TYPE,
+    run_compute_sanitizer,
+)
 
 
-def discover_kernels_dir(explicit: Path | None = None) -> Path:
+def discover_kernels_dir(
+    explicit: Path | None = None,
+    *,
+    cpu_only: bool = False,
+    gpu_only: bool = False,
+) -> Path:
     if explicit is not None:
         return explicit
+
+    def _matches(d: Path) -> bool:
+        has_cpu = (d / "example_cpu.so").is_file()
+        has_gpu = (d / "example_gpu.cubin").is_file()
+        if cpu_only:
+            return has_cpu
+        if gpu_only:
+            return has_gpu
+        return has_cpu and has_gpu
+
     kroot = ROOT / "artifacts" / "kernels"
     if kroot.is_dir():
         try:
-            gpu_arch, cpu_isa = resolve_targets()
-            preferred = kroot / f"{gpu_arch}-{cpu_isa}"
-            if (preferred / "example_cpu.so").is_file() and (preferred / "example_gpu.cubin").is_file():
-                return preferred
+            gpu_arch, cpu_isa = resolve_targets(need_gpu=not cpu_only)
+            if gpu_arch:
+                preferred = kroot / f"{gpu_arch}-{cpu_isa}"
+                if _matches(preferred):
+                    return preferred
+            if cpu_only:
+                cpu_pref = kroot / f"cpu-{cpu_isa}"
+                if _matches(cpu_pref):
+                    return cpu_pref
+                for d in sorted(p for p in kroot.iterdir() if p.is_dir() and p.name.endswith(f"-{cpu_isa}")):
+                    if _matches(d):
+                        return d
         except SystemExit:
             pass
         dirs = sorted(p for p in kroot.iterdir() if p.is_dir())
+        for d in dirs:
+            if _matches(d):
+                return d
         if len(dirs) == 1:
             return dirs[0]
-        for d in dirs:
-            if (d / "example_cpu.so").is_file() and (d / "example_gpu.cubin").is_file():
-                return d
     raise FileNotFoundError(
         "Could not locate compiled kernels under artifacts/kernels/<arch>-<isa>/; "
         "run `python3 scripts/build.py` first."
@@ -53,8 +84,12 @@ def f32_round(val: float) -> float:
 
 
 def test_example_cpu_cabi(kernels_dir: Path | None = None) -> None:
-    """Pure-CPU L0 test of `example_cpu.so` through 96-byte `KernCpuCtx`."""
-    kdir = discover_kernels_dir(kernels_dir)
+    """Pure-CPU L0 test of `example_cpu.so` through 112-byte `KernCpuCtx`."""
+    assert ctypes.sizeof(KernCpuCtx) == 112
+    assert KernCpuCtx.worker_numa_node.offset == 96
+    assert KernCpuCtx.parallel_for_numa.offset == 104
+
+    kdir = discover_kernels_dir(kernels_dir, cpu_only=True)
     so_path = kdir / "example_cpu.so"
     assert so_path.is_file(), f"missing {so_path}"
 
@@ -86,8 +121,27 @@ def test_example_cpu_cabi(kernels_dir: Path | None = None) -> None:
     )
     assert len(args_pack) == 40
 
-    with CpuAbiRunner(so_path, num_workers=4) as runner:
+    with CpuAbiRunner(so_path, num_workers=4, num_numa_nodes=2) as runner:
+        abi_args_size = runner.get_op_abi_args_size("kern_cpu_example_op")
+        assert abi_args_size == len(args_pack), (
+            f"kern_cpu_example_op__abi_args_size returned {abi_args_size}, expected {len(args_pack)}"
+        )
+
         ctx = runner.make_ctx(watch_value=watch_value, step_id=7)
+        assert ctx.struct_size == 112
+        assert ctx.worker_numa_node(ctx.pool_handle, 0) == 0
+        assert ctx.worker_numa_node(ctx.pool_handle, 1) == 1
+
+        seen_chunks: list[tuple[int, int]] = []
+
+        def _numa_task(wid: int, cid: int, _uctx: Any) -> None:
+            seen_chunks.append((int(wid), int(cid)))
+
+        cb = TASK_FN_TYPE(_numa_task)
+        ctx.parallel_for_numa(ctx.pool_handle, 1, 6, cb, None)
+        assert sorted(cid for _, cid in seen_chunks) == list(range(6))
+        assert all((wid % 2) == 1 for wid, _ in seen_chunks)
+
         rc = runner.call_op("kern_cpu_example_op", args_pack, ctx)
         assert rc == 0, f"kern_cpu_example_op returned error {rc}"
 
@@ -102,7 +156,9 @@ def test_example_cpu_cabi(kernels_dir: Path | None = None) -> None:
 
         # Fail-closed ABI & argument checks
         bad_abi_ctx = runner.make_ctx(watch_value=watch_value, abi_version=99)
-        assert runner.call_op("kern_cpu_example_op", args_pack, bad_abi_ctx) != 0
+        assert runner.call_op("kern_cpu_example_op", args_pack, bad_abi_ctx) == -2
+        small_struct_ctx = runner.make_ctx(watch_value=watch_value, struct_size=96)
+        assert runner.call_op("kern_cpu_example_op", args_pack, small_struct_ctx) == -2
         bad_watch_ctx = runner.make_ctx(watch_value=watch_value ^ 1)
         assert runner.call_op("kern_cpu_example_op", args_pack, bad_watch_ctx) != 0
         assert runner.call_op("kern_cpu_example_op", args_pack, ctx, args_size=8) != 0
@@ -110,7 +166,7 @@ def test_example_cpu_cabi(kernels_dir: Path | None = None) -> None:
 
 def test_example_gpu_cubin(kernels_dir: Path | None = None, gpu: int = 0) -> None:
     """GPU L0 test of `example_gpu.cubin` via pure-Python `ctypes` `CudaDriver`."""
-    kdir = discover_kernels_dir(kernels_dir)
+    kdir = discover_kernels_dir(kernels_dir, gpu_only=True)
     cubin_path = kdir / "example_gpu.cubin"
     assert cubin_path.is_file(), f"missing {cubin_path}"
 
@@ -274,7 +330,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Run L0 CPU + GPU operator unit tests.")
     ap.add_argument("--kernels", type=Path, default=None, help="Compiled kernels directory")
     ap.add_argument("--gpu", type=int, default=0, help="CUDA device index")
-    ap.add_argument("--cpu-only", action="store_true", help="Run only pure-CPU C-ABI unit test")
+    mode_group = ap.add_mutually_exclusive_group()
+    mode_group.add_argument("--cpu-only", action="store_true", help="Run only pure-CPU C-ABI unit test")
+    mode_group.add_argument("--gpu-only", action="store_true", help="Run only GPU .cubin unit test")
     ap.add_argument(
         "--sanitize",
         action="store_true",
@@ -283,12 +341,13 @@ def main() -> None:
     args = ap.parse_args()
 
     kernels_dir = args.kernels.resolve() if args.kernels is not None else None
-    test_example_cpu_cabi(kernels_dir)
-    print("L0 CPU C-ABI (96B KernCpuCtx) test: PASS")
+    if not args.gpu_only:
+        test_example_cpu_cabi(kernels_dir)
+        print("L0 CPU C-ABI (112B KernCpuCtx) test: PASS")
 
     if not args.cpu_only:
         if args.sanitize:
-            cmd = [sys.executable, str(Path(__file__).resolve()), "--gpu", str(args.gpu)]
+            cmd = [sys.executable, str(Path(__file__).resolve()), "--gpu-only", "--gpu", str(args.gpu)]
             if kernels_dir is not None:
                 cmd.extend(["--kernels", str(kernels_dir)])
             for tool in ("memcheck", "synccheck", "racecheck"):

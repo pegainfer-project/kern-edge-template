@@ -3,10 +3,12 @@
 Provides:
   - `CudaDriver`: pure-Python `ctypes` wrapper around `libcuda.so.1` for loading and
     launching compiled `.cubin` kernels with zero PyTorch dependency.
-  - `KernCpuCtx`: exact 96-byte LP64 `ctypes.Structure` matching `include/kern_edge_cpu_abi.h`.
+  - `KernCpuCtx`: exact 112-byte LP64 `ctypes.Structure` matching `include/kern_edge_cpu_abi.h`.
   - `CpuAbiRunner`: loads a `cpu_cabi` `.so`, verifies `kern_edge_cpu_abi_version() == 1`,
-    and supplies resident-pool `parallel_for`, `parallel_steal`, and 64B-aligned `thread_scratch`.
-  - `run_compute_sanitizer`: executes a command under `compute-sanitizer --tool <tool>`.
+    and supplies resident-pool `parallel_for`, `parallel_steal`, 64B-aligned `thread_scratch`,
+    `worker_numa_node`, and `parallel_for_numa`.
+  - `run_compute_sanitizer`: executes a command under `compute-sanitizer --tool <tool>` with
+    process-group isolation, timeout, and clean teardown.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import ctypes
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import threading
 from typing import Any
@@ -186,7 +189,7 @@ class CudaDriver:
 
 
 # ---------------------------------------------------------------------------
-# 96-byte CPU C-ABI contract matching `include/kern_edge_cpu_abi.h` (LP64)
+# 112-byte CPU C-ABI contract matching `include/kern_edge_cpu_abi.h` (LP64)
 # ---------------------------------------------------------------------------
 
 KERN_EDGE_CPU_ABI_VERSION = 1
@@ -196,28 +199,34 @@ PARALLEL_FN_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, TASK
 SCRATCH_FN_TYPE = ctypes.CFUNCTYPE(
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_size_t)
 )
+WORKER_NUMA_NODE_FN_TYPE = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32)
+PARALLEL_FOR_NUMA_FN_TYPE = ctypes.CFUNCTYPE(
+    None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, TASK_FN_TYPE, ctypes.c_void_p
+)
 
 
 class KernCpuCtx(ctypes.Structure):
     _fields_ = [
-        ("abi_version", ctypes.c_uint32),      # offset 0
-        ("struct_size", ctypes.c_uint32),      # offset 4
-        ("num_workers", ctypes.c_uint32),      # offset 8
-        ("numa_node", ctypes.c_uint32),        # offset 12
-        ("num_numa_nodes", ctypes.c_uint32),   # offset 16
-        ("flags", ctypes.c_uint32),            # offset 20
-        ("step_id", ctypes.c_uint64),          # offset 24
-        ("watch_value", ctypes.c_uint64),      # offset 32
-        ("pool_handle", ctypes.c_void_p),      # offset 40
-        ("cancel_flag", ctypes.c_void_p),      # offset 48
-        ("reserved", ctypes.c_uint64 * 2),     # offset 56
-        ("parallel_for", PARALLEL_FN_TYPE),    # offset 72
-        ("parallel_steal", PARALLEL_FN_TYPE),  # offset 80
-        ("thread_scratch", SCRATCH_FN_TYPE),   # offset 88
+        ("abi_version", ctypes.c_uint32),               # offset 0
+        ("struct_size", ctypes.c_uint32),               # offset 4
+        ("num_workers", ctypes.c_uint32),               # offset 8
+        ("numa_node", ctypes.c_uint32),                 # offset 12
+        ("num_numa_nodes", ctypes.c_uint32),            # offset 16
+        ("flags", ctypes.c_uint32),                     # offset 20
+        ("step_id", ctypes.c_uint64),                   # offset 24
+        ("watch_value", ctypes.c_uint64),               # offset 32
+        ("pool_handle", ctypes.c_void_p),               # offset 40
+        ("cancel_flag", ctypes.c_void_p),               # offset 48
+        ("reserved", ctypes.c_uint64 * 2),              # offset 56
+        ("parallel_for", PARALLEL_FN_TYPE),             # offset 72
+        ("parallel_steal", PARALLEL_FN_TYPE),           # offset 80
+        ("thread_scratch", SCRATCH_FN_TYPE),            # offset 88
+        ("worker_numa_node", WORKER_NUMA_NODE_FN_TYPE), # offset 96
+        ("parallel_for_numa", PARALLEL_FOR_NUMA_FN_TYPE),  # offset 104
     ]
 
 
-assert ctypes.sizeof(KernCpuCtx) == 96, f"KernCpuCtx size mismatch: {ctypes.sizeof(KernCpuCtx)} != 96"
+assert ctypes.sizeof(KernCpuCtx) == 112, f"KernCpuCtx size mismatch: {ctypes.sizeof(KernCpuCtx)} != 112"
 assert KernCpuCtx.step_id.offset == 24
 assert KernCpuCtx.watch_value.offset == 32
 assert KernCpuCtx.pool_handle.offset == 40
@@ -226,12 +235,32 @@ assert KernCpuCtx.reserved.offset == 56
 assert KernCpuCtx.parallel_for.offset == 72
 assert KernCpuCtx.parallel_steal.offset == 80
 assert KernCpuCtx.thread_scratch.offset == 88
+assert KernCpuCtx.worker_numa_node.offset == 96
+assert KernCpuCtx.parallel_for_numa.offset == 104
+
+
+def pack_aligned_args(args_pack: bytes | bytearray) -> tuple[ctypes.Array[ctypes.c_uint64], int]:
+    """Copy `args_pack` into an 8-byte-aligned backing buffer matching the C-ABI contract."""
+    n_bytes = len(args_pack)
+    n_words = max(1, (n_bytes + 7) // 8)
+    buf = (ctypes.c_uint64 * n_words)()
+    addr = ctypes.addressof(buf)
+    assert addr % 8 == 0, f"args_pack backing buffer not 8-byte aligned: {addr:#x}"
+    if n_bytes:
+        ctypes.memmove(addr, bytes(args_pack), n_bytes)
+    return buf, addr
 
 
 class CpuAbiRunner:
-    """Loads a `cpu_cabi` `.so` and dispatches ops with a live 96-byte `KernCpuCtx`."""
+    """Loads a `cpu_cabi` `.so` and dispatches ops with a live 112-byte `KernCpuCtx`."""
 
-    def __init__(self, so_path: Path, num_workers: int = 4, scratch_bytes: int = 65536) -> None:
+    def __init__(
+        self,
+        so_path: Path,
+        num_workers: int = 4,
+        scratch_bytes: int = 65536,
+        num_numa_nodes: int = 1,
+    ) -> None:
         self.so_path = so_path
         self.lib = ctypes.CDLL(str(so_path))
         self.lib.kern_edge_cpu_abi_version.argtypes = []
@@ -241,6 +270,7 @@ class CpuAbiRunner:
             raise RuntimeError(f"{so_path}: ABI version {ver} != {KERN_EDGE_CPU_ABI_VERSION}")
 
         self.num_workers = max(1, num_workers)
+        self.num_numa_nodes = max(1, num_numa_nodes)
         self.scratch_bytes = scratch_bytes
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.num_workers)
         self._pool_sentinel = ctypes.c_uint64(0x4B45524E504F4F4C)
@@ -302,9 +332,48 @@ class CpuAbiRunner:
                 out_bytes[0] = self.scratch_bytes
             return self._scratch_ptrs[idx]
 
+        def _worker_numa_node(handle: Any, worker_idx: int) -> int:
+            idx = int(worker_idx)
+            if not handle or int(handle) != self._pool_handle_addr or idx < 0 or idx >= self.num_workers:
+                return 0
+            return idx % self.num_numa_nodes
+
+        def _parallel_for_numa(
+            handle: Any, numa_node: int, total_chunks: int, fn: Any, user_ctx: Any
+        ) -> None:
+            if not handle or int(handle) != self._pool_handle_addr or total_chunks == 0:
+                return
+            target_node = int(numa_node)
+            workers = [w for w in range(self.num_workers) if (w % self.num_numa_nodes) == target_node]
+            if not workers:
+                return
+            active = workers[: min(len(workers), total_chunks)]
+            per = (total_chunks + len(active) - 1) // len(active)
+
+            def _run(slot: int, wid: int) -> None:
+                start = slot * per
+                end = min(total_chunks, start + per)
+                for chunk_id in range(start, end):
+                    fn(wid, chunk_id, user_ctx)
+
+            futs = [self.pool.submit(_run, slot, wid) for slot, wid in enumerate(active)]
+            for fut in futs:
+                fut.result()
+
         self._cb_for = PARALLEL_FN_TYPE(_parallel_for)
         self._cb_steal = PARALLEL_FN_TYPE(_parallel_steal)
         self._cb_scratch = SCRATCH_FN_TYPE(_thread_scratch)
+        self._cb_worker_numa_node = WORKER_NUMA_NODE_FN_TYPE(_worker_numa_node)
+        self._cb_parallel_for_numa = PARALLEL_FOR_NUMA_FN_TYPE(_parallel_for_numa)
+
+    def get_op_abi_args_size(self, symbol: str) -> int | None:
+        """Query optional `<symbol>__abi_args_size(void) -> uint32_t` if exported."""
+        hook = getattr(self.lib, f"{symbol}__abi_args_size", None)
+        if hook is None:
+            return None
+        hook.argtypes = []
+        hook.restype = ctypes.c_uint32
+        return int(hook())
 
     def make_ctx(
         self,
@@ -312,13 +381,15 @@ class CpuAbiRunner:
         step_id: int = 0,
         abi_version: int = KERN_EDGE_CPU_ABI_VERSION,
         struct_size: int | None = None,
+        numa_node: int = 0,
+        num_numa_nodes: int | None = None,
     ) -> KernCpuCtx:
         ctx = KernCpuCtx()
         ctx.abi_version = abi_version
         ctx.struct_size = ctypes.sizeof(KernCpuCtx) if struct_size is None else struct_size
         ctx.num_workers = self.num_workers
-        ctx.numa_node = 0
-        ctx.num_numa_nodes = 1
+        ctx.numa_node = numa_node
+        ctx.num_numa_nodes = self.num_numa_nodes if num_numa_nodes is None else num_numa_nodes
         ctx.flags = 0
         ctx.step_id = step_id
         ctx.watch_value = watch_value
@@ -329,6 +400,8 @@ class CpuAbiRunner:
         ctx.parallel_for = self._cb_for
         ctx.parallel_steal = self._cb_steal
         ctx.thread_scratch = self._cb_scratch
+        ctx.worker_numa_node = self._cb_worker_numa_node
+        ctx.parallel_for_numa = self._cb_parallel_for_numa
         return ctx
 
     def call_op(
@@ -341,9 +414,9 @@ class CpuAbiRunner:
         fn = getattr(self.lib, symbol)
         fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(KernCpuCtx)]
         fn.restype = ctypes.c_int32
-        buf = (ctypes.c_ubyte * len(args_pack)).from_buffer_copy(args_pack)
+        buf, addr = pack_aligned_args(args_pack)
         size = len(args_pack) if args_size is None else args_size
-        return int(fn(ctypes.byref(buf), size, ctypes.byref(ctx)))
+        return int(fn(ctypes.c_void_p(addr), size, ctypes.byref(ctx)))
 
     def close(self) -> None:
         self.pool.shutdown(wait=True)
@@ -375,18 +448,56 @@ def find_compute_sanitizer() -> str:
     raise FileNotFoundError("Could not locate `compute-sanitizer` (checked CUDA_HOME, PATH, /usr/local/cuda/bin).")
 
 
+def _terminate_process_group(proc: subprocess.Popen[str], grace_s: float = 5.0) -> tuple[str, str]:
+    """Terminate an isolated child process group cleanly (SIGTERM -> grace -> SIGKILL)."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        return proc.communicate(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        return proc.communicate()
+
+
 def run_compute_sanitizer(
     cmd: list[str],
     tool: str = "memcheck",
     cwd: Path | None = None,
+    timeout: float = 300.0,
+    sanitizer_bin: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    sanitizer = find_compute_sanitizer()
+    sanitizer = sanitizer_bin or find_compute_sanitizer()
     full_cmd = [sanitizer, "--tool", tool, "--error-exitcode", "1", *cmd]
-    proc = subprocess.run(full_cmd, cwd=cwd, capture_output=True, text=True, check=False)
-    combined = proc.stdout + proc.stderr
+    proc = subprocess.Popen(
+        full_cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        out_tail, err_tail = _terminate_process_group(proc)
+        raise RuntimeError(
+            f"compute-sanitizer ({tool}) timed out after {timeout:.1f}s:\n{out_tail}\n{err_tail}"
+        ) from exc
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+
+    combined = stdout + stderr
     expected_ok = "RACECHECK SUMMARY: 0 hazards" if tool == "racecheck" else "ERROR SUMMARY: 0 errors"
     if proc.returncode != 0 or expected_ok not in combined:
         raise RuntimeError(
-            f"compute-sanitizer ({tool}) failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+            f"compute-sanitizer ({tool}) failed (rc={proc.returncode}):\n{stdout}\n{stderr}"
         )
-    return proc
+    return subprocess.CompletedProcess(full_cmd, proc.returncode, stdout, stderr)
