@@ -7,13 +7,6 @@ nvcc = ""                     # Optional: pin nvcc version substring (e.g. "12.8
 cc = ""                       # Optional: override host C compiler (default: gcc)
 cxx = ""                      # Optional: override host C++ compiler (default: g++)
 
-[upstreams]
-# Example pinned git submodule under third_party/:
-# [upstreams.example_lib]
-# path = "third_party/example_lib"
-# revision = "<40-char-git-sha>"
-# license = "Apache-2.0"
-
 [cuda_flags]
 common = ["-std=c++17", "--expt-relaxed-constexpr", "-O3", "-lineinfo"]
 

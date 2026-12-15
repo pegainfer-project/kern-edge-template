@@ -186,7 +186,6 @@ class TestCheckScript(unittest.TestCase):
                 "precision.toml",
                 "kernels.toml",
                 "kern-edge.toml.example",
-                "upstreams.json",
                 "kernels/cpu/example_cpu.c",
                 "kernels/cuda/example_gpu.cu",
                 "workloads/serve.toml",

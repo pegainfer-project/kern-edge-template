@@ -3,8 +3,7 @@
 Requires Python >= 3.11 (stdlib `tomllib`). Provides TOML loading, atomic file writes,
 SHA-256 hashing, `[geometry]` profile inheritance, CUDA/CPU target detection and
 precedence resolution (`CLI > env > machine.toml > model.toml > probe`) with multi-GPU
-`[[gpus]]` support, fail-closed `kern-edge` binary / `kern_edge_cpu_abi.h` discovery,
-and `.gitmodules` / git submodule verification.
+`[[gpus]]` support, and fail-closed `kern-edge` binary / `kern_edge_cpu_abi.h` discovery.
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ import hashlib
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import subprocess
 import tempfile
@@ -393,101 +391,4 @@ def find_kern_edge_bin(explicit: str = "", *, required: bool = False, root: Path
             "Could not locate `kern-edge` binary "
             "(set `KERN_EDGE_BIN`, pass `--kern-edge-bin`, or add to PATH)."
         )
-    return None
-
-
-def parse_gitmodules(gitmodules_path: Path) -> list[dict[str, str]]:
-    """Parse `.gitmodules`, preserving `[submodule "<name>"]` distinct from `path` and `url`."""
-    if not gitmodules_path.is_file():
-        return []
-    entries: list[dict[str, str]] = []
-    cur: dict[str, str] | None = None
-    header_re = re.compile(r'^\s*\[submodule\s+"(.+)"\]\s*$')
-    kv_re = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=\s*(.+?)\s*$")
-    for raw_line in gitmodules_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith(("#", ";")):
-            continue
-        hm = header_re.match(raw_line)
-        if hm:
-            cur = {"name": hm.group(1)}
-            entries.append(cur)
-            continue
-        if cur is not None:
-            km = kv_re.match(raw_line)
-            if km:
-                key = km.group(1).lower()
-                val = km.group(2).strip()
-                if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
-                    val = val[1:-1]
-                cur[key] = val
-    return entries
-
-
-def check_git_submodule(
-    repo: Path,
-    expected_rev: str,
-    name: str,
-    *,
-    gitmodules_path: Path | None = None,
-    root: Path | None = None,
-    timeout: float = 30.0,
-) -> str | None:
-    """Verify `repo` is an initialized git checkout at `expected_rev` (not parent repo HEAD)."""
-    base = root if root is not None else ROOT
-    gm_path = gitmodules_path if gitmodules_path is not None else (base / ".gitmodules")
-    if gm_path.is_file():
-        entries = parse_gitmodules(gm_path)
-        try:
-            rel_posix = repo.resolve().relative_to(base.resolve()).as_posix()
-        except ValueError:
-            rel_posix = repo.as_posix()
-        matched = [
-            e
-            for e in entries
-            if e.get("path", "").rstrip("/") == rel_posix.rstrip("/") or e.get("name") == name
-        ]
-        if matched and all(e.get("path", "").rstrip("/") != rel_posix.rstrip("/") for e in matched):
-            found_paths = ", ".join(e.get("path", "<unset>") for e in matched)
-            return (
-                f"upstream submodule `{name}` path mismatch in `.gitmodules`: "
-                f"expected `{rel_posix}`, found `{found_paths}`"
-            )
-
-    if not repo.is_dir():
-        return f"missing upstream submodule `{name}` at `{repo}`"
-    try:
-        proc_top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return f"timed out reading git toplevel for submodule `{name}` at `{repo}`"
-    if proc_top.returncode != 0 or Path(proc_top.stdout.strip()).resolve() != repo.resolve():
-        return (
-            f"upstream submodule `{name}` at `{repo}` is not an initialized git checkout "
-            "(run `git submodule update --init --recursive`)"
-        )
-    try:
-        proc_head = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return f"timed out reading git HEAD for submodule `{name}` at `{repo}`"
-    if proc_head.returncode != 0:
-        return f"failed to read git HEAD for submodule `{name}`: {proc_head.stderr.strip()}"
-    actual = proc_head.stdout.strip()
-    if actual != expected_rev:
-        return f"upstream submodule `{name}` revision mismatch: expected {expected_rev}, got {actual}"
     return None

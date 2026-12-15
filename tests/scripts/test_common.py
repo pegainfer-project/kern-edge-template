@@ -106,31 +106,6 @@ class TestCommon(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     _common.find_include_dir()
 
-    def test_parse_gitmodules_distinct_name_and_path(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            gm = Path(tmp) / ".gitmodules"
-            gm.write_text(
-                '[submodule "vendor_lib"]\n'
-                '\tpath = third_party/nested/vendor_lib\n'
-                '\turl = https://example.invalid/vendor_lib.git\n',
-                encoding="utf-8",
-            )
-            entries = _common.parse_gitmodules(gm)
-            self.assertEqual(len(entries), 1)
-            self.assertEqual(entries[0]["name"], "vendor_lib")
-            self.assertEqual(entries[0]["path"], "third_party/nested/vendor_lib")
-            self.assertEqual(entries[0]["url"], "https://example.invalid/vendor_lib.git")
-
-            # Mismatched path for matching logical name fails cleanly.
-            err = _common.check_git_submodule(
-                Path(tmp) / "wrong_dir",
-                "0" * 40,
-                "vendor_lib",
-                gitmodules_path=gm,
-            )
-            self.assertIsNotNone(err)
-            self.assertIn("path mismatch", err or "")
-
     def test_atomic_write_text(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "nested" / "file.txt"

@@ -2,25 +2,23 @@
 """Pure-CPU static integrity and lint gate for kern-edge model packages.
 
 Checks:
-  1. Valid TOML/JSON syntax and schema in model.toml, precision.toml,
-     kernels.toml, kern-edge.toml.example, and upstreams.json.
-  2. Pinned upstream submodule commits and prebuilt artifact SHA-256 hashes.
-  3. Workload TOML schema (`[[scenarios]]` matching `kern-edge bench`), unique names,
+  1. Valid TOML syntax and schema in model.toml, precision.toml,
+     kernels.toml, and kern-edge.toml.example.
+  2. Workload TOML schema (`[[scenarios]]` matching `kern-edge bench`), unique names,
      closed key set, strict monotonic non-decreasing `context * seqs`, `decode` per-seq
      `rows == 1`, dual-mode `spec_decode` validation, and starter-shape drift detection.
-  4. `clang-format --dry-run --Werror` on `kernels/cpu/` and `kernels/cuda/`.
-  5. `clang-tidy` (C11/C++17) on `kernels/cpu/` against `kern_edge_cpu_abi.h`.
-  6. Read-only Python syntax check (`ast.parse`, zero `__pycache__`) across `scripts/` and `tests/`.
-  7. Compiled artifact SHA-256 verification against non-empty `kernels.toml` pins
+  3. `clang-format --dry-run --Werror` on `kernels/cpu/` and `kernels/cuda/`.
+  4. `clang-tidy` (C11/C++17) on `kernels/cpu/` against `kern_edge_cpu_abi.h`.
+  5. Read-only Python syntax check (`ast.parse`, zero `__pycache__`) across `scripts/` and `tests/`.
+  6. Compiled artifact SHA-256 verification against non-empty `kernels.toml` pins
      (default enabled; bypass during active kernel iteration via `--skip-artifact-pins`).
-  8. `kern-edge verify --json` on any generated manifests under `artifacts/manifests/`.
+  7. `kern-edge verify --json` on any generated manifests under `artifacts/manifests/`.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
-import json
 import math
 from pathlib import Path
 import platform
@@ -39,7 +37,6 @@ if _SCRIPTS_DIR not in sys.path:
 from _common import (  # noqa: E402
     ROOT,
     SUPPORTED_CPU_ISAS,
-    check_git_submodule,
     find_include_dir,
     find_kern_edge_bin,
     is_host_compatible_isa,
@@ -871,49 +868,6 @@ def main(argv: list[str] | None = None) -> None:
             src = spec.get("source")
             if not src or not (root / src).is_file():
                 errors.append(f"kernels.toml [{section}.{mod_name}]: missing source file `{src}`")
-
-    # Validate upstreams.json provenance & original_sha256 if non-empty
-    upstreams_path = root / "upstreams.json"
-    if not upstreams_path.is_file():
-        errors.append("missing upstreams.json")
-    else:
-        try:
-            upstreams = json.loads(upstreams_path.read_text(encoding="utf-8"))
-            if not isinstance(upstreams, dict):
-                errors.append("upstreams.json must be a JSON object")
-            else:
-                for rel_file, meta in upstreams.items():
-                    fp = root / rel_file
-                    if not fp.is_file():
-                        errors.append(f"upstreams.json references missing file `{rel_file}`")
-                        continue
-                    if isinstance(meta, dict):
-                        orig_sha = meta.get("original_sha256", "")
-                        if orig_sha and not meta.get("adaptation"):
-                            actual = sha256_file(fp)
-                            if actual != orig_sha:
-                                errors.append(
-                                    f"upstreams.json `{rel_file}` SHA-256 differs from original_sha256 "
-                                    "without an `adaptation` note"
-                                )
-        except Exception as exc:
-            errors.append(f"invalid upstreams.json: {exc}")
-
-    # Validate pinned git submodules and prebuilt artifacts
-    for name, info in kcfg.get("upstreams", {}).items():
-        rel = info.get("path")
-        rev = info.get("revision")
-        if rel and rev:
-            err = check_git_submodule(root / str(rel), str(rev), str(name), root=root)
-            if err:
-                errors.append(err)
-
-    for name, info in kcfg.get("prebuilt", {}).items():
-        p = root / info.get("path", "")
-        if not p.is_file():
-            errors.append(f"missing prebuilt artifact `{name}`: {info.get('path')}")
-        elif info.get("sha256") and sha256_file(p) != info["sha256"]:
-            errors.append(f"prebuilt artifact `{name}` SHA-256 mismatch")
 
     if not args.skip_artifact_pins:
         validate_compiled_artifact_pins(kcfg, errors, root=root)

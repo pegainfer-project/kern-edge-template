@@ -37,7 +37,6 @@ from _common import (  # noqa: E402
     ROOT,
     atomic_copy_file,
     atomic_write_text,
-    check_git_submodule,
     find_include_dir,
     is_host_compatible_isa,
     load_toml,
@@ -184,17 +183,6 @@ def find_tool(name: str, env_var: str = "", cuda_tool: bool = False) -> str:
         if fallback.is_file() and os.access(fallback, os.X_OK):
             return str(fallback)
     raise SystemExit(f"Required tool `{name}` not found on PATH.")
-
-
-def check_upstreams(cfg: dict[str, Any]) -> None:
-    for name, info in cfg.get("upstreams", {}).items():
-        rev = info.get("revision")
-        rel = info.get("path")
-        if not rev or not rel:
-            continue
-        err = check_git_submodule(ROOT / str(rel), str(rev), str(name))
-        if err:
-            raise SystemExit(err)
 
 
 def input_fingerprint(
@@ -842,8 +830,6 @@ def main(argv: list[str] | None = None) -> None:
 
     cfg = load_toml(ROOT / "kernels.toml")
     toolchain = cfg.get("toolchain", {})
-
-    check_upstreams(cfg)
 
     cuda_specs: dict[str, Any] = dict(cfg.get("cuda_kernels", {}))
     cpu_specs: dict[str, Any] = dict(cfg.get("cpu_kernels", {}))

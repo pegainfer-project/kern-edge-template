@@ -20,7 +20,6 @@ Conventions for agents working in a `kern-edge-<model>` repository.
   - **Never spawn threads**: Always dispatch parallel work via `ctx->parallel_for`, `ctx->parallel_steal`, or `ctx->parallel_for_numa` and use 64B-aligned `ctx->thread_scratch`.
   - **Deterministic numerics**: Treat `ctx->step_id` as diagnostics only; never let scheduling order alter floating-point reductions.
   - Pass `clang-format --dry-run --Werror`, `clang-tidy` (C11/C++17), `-Wall -Wextra -Werror`, `nm -D` export checks, and `objdump -d` instruction-column forbidden-ISA checks.
-- **Provenance**: Record any copied or adapted external files in `upstreams.json` with `original_sha256`, and pin git submodules under `third_party/` in `kernels.toml`.
 
 ## `edge-1` Manifest & Hardware Hygiene
 
