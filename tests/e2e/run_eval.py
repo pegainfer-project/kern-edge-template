@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """L2 end-to-end evaluation harness for kern-edge model packages.
 
-Supports two execution modes and built-in progressive GSM8K grading (zero PyTorch):
+Supports two execution modes and built-in progressive dataset grading (zero PyTorch):
   1. Offline batch (`--mode batch`):
      Invokes `kern-edge run --prompts-jsonl <INPUT> --out-jsonl <OUTPUT> [--resume]`
      for deterministic, crash-resumable dataset evaluation without HTTP overhead.
@@ -9,9 +9,13 @@ Supports two execution modes and built-in progressive GSM8K grading (zero PyTorc
      Queries a running `kern-edge serve` instance via OpenAI `/v1/chat/completions`,
      Anthropic `/v1/messages`, or optional `lm-eval` (`--lm-eval --tasks <list>`).
 
-Progressive GSM8K bring-up ladder (`--dataset <gsm8k_dir_or_file>`):
-  - Fast iteration:   `--limit 200`  (rapid debug loop catching template/norm/RoPE/MoE bugs)
-  - Full acceptance:  `--limit 0`    (full test set, e.g. 1,319 items, vs published model-card / technical-report reference score)
+Built-in task types (`--task-type`):
+  - `gsm8k`: numeric math grading (`####`, `\\boxed{}`, final-answer phrasing, fallback literal)
+  - `mcq`:   multiple-choice option letter (`A`..`J`) grading
+  - `exact`: normalized exact-match grading for generic JSONL datasets
+
+Reports accuracy alongside speculative Layer-2 metrics (`mean_accept_len`, `effective_tok_s`)
+and enforces `.meta.json` provenance validation on `--resume`.
 """
 
 from __future__ import annotations
@@ -25,7 +29,8 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,11 +38,17 @@ _SCRIPTS_DIR = str(ROOT / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from _common import find_kern_edge_bin  # noqa: E402
+from _common import atomic_write_text, find_kern_edge_bin, sha256_file  # noqa: E402
 
 DEFAULT_GSM8K_TEMPLATE = (
     "Solve the following math problem step by step. "
     "Put your final numeric answer after `#### ` on the last line.\n\n"
+    "Question: {question}"
+)
+
+DEFAULT_MCQ_TEMPLATE = (
+    "Answer the following multiple-choice question. "
+    "Put the final option letter after `#### ` on the last line.\n\n"
     "Question: {question}"
 )
 
@@ -58,24 +69,45 @@ _FINAL_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MCQ_PHRASE_RE = re.compile(
+    r"(?:final\s+answer|the\s+answer\s+is|(?<![A-Za-z])answer)[ \t]*(?:is|=|:)?[ \t]*(?:\*\*|\*|`|\(|\$)*([A-Ja-j])\b",
+    re.IGNORECASE,
+)
+
+_TRAIN_SPLIT_RE = re.compile(r"^train(?:[_.-]|$)", re.IGNORECASE)
+_RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
 
 def canonical_id_key(val: Any) -> str:
     return json.dumps(val, sort_keys=True, separators=(",", ":"))
 
 
-def strip_thinking(text: str) -> str:
-    """Remove `<think>...</think>` reasoning blocks before extracting final answers."""
-    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.IGNORECASE | re.DOTALL)
-    # Handle chat templates that append `<think>\n` in the prompt so only `</think>` appears in output.
-    close_matches = list(re.finditer(r"</think>", cleaned, flags=re.IGNORECASE))
+def strip_thinking(
+    text: str,
+    *,
+    reasoning_open: str = "<think>",
+    reasoning_close: str = "</think>",
+) -> str:
+    """Remove reasoning blocks before extracting final answers.
+
+    When an opening delimiter appears without a matching closing delimiter (truncated
+    generation), returns only the text preceding the opening tag (`""` if empty) so
+    intermediate scratchpad text is never mis-graded as a final answer.
+    """
+    if not reasoning_open or not reasoning_close:
+        return text.strip()
+    open_pat = re.escape(reasoning_open)
+    close_pat = re.escape(reasoning_close)
+
+    cleaned = re.sub(rf"{open_pat}.*?{close_pat}", "", text, flags=re.IGNORECASE | re.DOTALL)
+    # Handle chat templates that append the opening tag in the prompt so only close appears in output.
+    close_matches = list(re.finditer(close_pat, cleaned, flags=re.IGNORECASE))
     if close_matches:
         cleaned = cleaned[close_matches[-1].end() :]
-    # Handle truncated unclosed `<think>` if non-empty text precedes it.
-    open_match = re.search(r"<think>", cleaned, flags=re.IGNORECASE)
+    # Truncated unclosed reasoning block: preserve only non-empty text before the tag, never the unclosed body.
+    open_match = re.search(open_pat, cleaned, flags=re.IGNORECASE)
     if open_match:
-        prefix = cleaned[: open_match.start()].strip()
-        if prefix:
-            cleaned = prefix
+        cleaned = cleaned[: open_match.start()]
     return cleaned.strip()
 
 
@@ -173,20 +205,32 @@ def _looks_like_gsm8k_hash_answer(fragment: str) -> bool:
     frag = fragment.strip()
     if not frag:
         return False
-    # Strip leading Markdown emphasis/code wrappers (e.g. `#### **42**`, `#### \`42\``).
     frag = re.sub(r"^(?:\*\*|\*|`)+", "", frag).strip()
     if not frag:
         return False
-    # Reject Markdown headings like `#### Step 2: ...`, `#### 1. First step`, `#### Final Solution`.
     if re.match(r"^[A-Za-z]", frag) or re.match(r"^\d+[.)]\s+[A-Za-z]", frag):
         return False
     return True
 
 
-def extract_gold_answer(raw: Any) -> str | None:
-    """Extract canonical numeric ground truth from GSM8K `answer` / `gold` field."""
+def extract_gold_answer(raw: Any, *, task_type: str = "gsm8k") -> str | None:
+    """Extract canonical ground truth for `gsm8k`, `mcq`, or `exact` datasets."""
     if raw is None:
         return None
+    if task_type == "mcq":
+        if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw < 10:
+            return chr(ord("A") + raw)
+        text = str(raw).strip()
+        if not text:
+            return None
+        if text.isdigit() and 0 <= int(text) < 10:
+            return chr(ord("A") + int(text))
+        m = re.match(r"^\(?([A-Ja-j])\)?(?:[.)]|\s|$)", text)
+        return m.group(1).upper() if m else None
+    if task_type == "exact":
+        text = " ".join(str(raw).strip().split())
+        return text if text else None
+
     text = str(raw).strip()
     if not text:
         return None
@@ -199,11 +243,42 @@ def extract_gold_answer(raw: Any) -> str | None:
     return extract_number_from_fragment(text, take_first=False)
 
 
-def extract_predicted_answer(text: str) -> str | None:
-    """Extract canonical numeric prediction from model output."""
-    cleaned = strip_thinking(text)
+def extract_predicted_answer(
+    text: str,
+    *,
+    task_type: str = "gsm8k",
+    reasoning_open: str = "<think>",
+    reasoning_close: str = "</think>",
+) -> str | None:
+    """Extract canonical prediction from model output for `gsm8k`, `mcq`, or `exact`."""
+    cleaned = strip_thinking(text, reasoning_open=reasoning_open, reasoning_close=reasoning_close)
     if not cleaned:
         return None
+
+    if task_type == "exact":
+        hashes = re.findall(r"(?<!#)####(?!#)[ \t]*([^\n]+)", cleaned)
+        if hashes:
+            ans = " ".join(hashes[-1].strip().split())
+            if ans:
+                return ans
+        return " ".join(cleaned.strip().split()) or None
+
+    if task_type == "mcq":
+        hashes = re.findall(r"(?<!#)####(?!#)[ \t]*([^\n]+)", cleaned)
+        for frag in reversed(hashes):
+            m = re.search(r"\b([A-Ja-j])\b", frag)
+            if m:
+                return m.group(1).upper()
+        boxed = extract_boxed_contents(cleaned)
+        if boxed:
+            m = re.search(r"\b([A-Ja-j])\b", boxed[-1])
+            if m:
+                return m.group(1).upper()
+        phrases = [m.group(1) for m in _MCQ_PHRASE_RE.finditer(cleaned)]
+        if phrases:
+            return phrases[-1].upper()
+        standalone = re.findall(r"(?<![A-Za-z0-9])([A-J])(?![A-Za-z0-9])", cleaned)
+        return standalone[-1].upper() if standalone else None
 
     # 1. Standard GSM8K `#### <number>` delimiter (ignoring Markdown headings like `#### Step 2:`)
     hashes = re.findall(r"(?<!#)####(?!#)[ \t]*([^\n]+)", cleaned)
@@ -241,21 +316,59 @@ def numbers_equal(pred: str | None, gold: str | None) -> bool:
     return abs(p_val - g_val) <= Decimal("1e-6")
 
 
+def answers_equal(pred: str | None, gold: str | None, *, task_type: str = "gsm8k") -> bool:
+    if pred is None or gold is None:
+        return False
+    if task_type == "gsm8k":
+        return numbers_equal(pred, gold)
+    if task_type == "mcq":
+        return pred.strip().upper() == gold.strip().upper()
+    return " ".join(pred.strip().split()) == " ".join(gold.strip().split())
+
+
 def resolve_dataset_files(dataset_path: Path) -> list[Path]:
-    """Resolve a dataset file (`.jsonl`/`.parquet`) or HF dataset directory to ordered shard files."""
+    """Resolve a dataset file (`.jsonl`/`.parquet`) or HF dataset directory to ordered test-split shards.
+
+    Automatically excludes `train*` shards when scanning directories so evaluation never
+    silently grades on a training split.
+    """
     if dataset_path.is_file():
         return [dataset_path]
     if not dataset_path.is_dir():
         raise SystemExit(f"Dataset path not found: {dataset_path}")
 
-    for base in (dataset_path / "main", dataset_path):
+    saw_train_only = False
+    for base in (dataset_path / "main", dataset_path / "data", dataset_path):
         if not base.is_dir():
             continue
-        for pattern in ("test*.parquet", "*.parquet", "test*.jsonl", "*.jsonl"):
-            found = sorted(p for p in base.glob(pattern) if p.is_file())
-            if found:
-                return found
+        for pattern in (
+            "test*.parquet",
+            "validation*.parquet",
+            "val*.parquet",
+            "eval*.parquet",
+            "*.parquet",
+            "test*.jsonl",
+            "validation*.jsonl",
+            "val*.jsonl",
+            "eval*.jsonl",
+            "*.jsonl",
+        ):
+            raw_found = sorted(p for p in base.glob(pattern) if p.is_file())
+            if not raw_found:
+                continue
+            if pattern.startswith("*."):
+                filtered = [p for p in raw_found if not _TRAIN_SPLIT_RE.match(p.stem)]
+                if not filtered:
+                    saw_train_only = True
+                    continue
+                return filtered
+            return raw_found
 
+    if saw_train_only:
+        raise SystemExit(
+            f"Only `train*` dataset files were found under `{dataset_path}` (excluded from auto-discovery "
+            "to prevent silently grading on a training split; pass an explicit test file path if intended)."
+        )
     raise SystemExit(
         f"No `.parquet` or `.jsonl` dataset files found under directory: {dataset_path}"
     )
@@ -281,17 +394,25 @@ def iter_dataset_rows(files: list[Path]) -> list[tuple[str, dict[str, Any]]]:
                 line = line.strip()
                 if not line:
                     continue
-                rows.append((f"{path}:{idx + 1}", json.loads(line)))
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise SystemExit(f"{path}:{idx + 1}: invalid JSON in dataset file: {exc}") from exc
+                if not isinstance(parsed, dict):
+                    raise SystemExit(f"{path}:{idx + 1}: dataset record must be a JSON object")
+                rows.append((f"{path}:{idx + 1}", parsed))
     return rows
 
 
-def load_gsm8k_dataset(
+def load_eval_dataset(
     dataset_path: Path,
     limit: int,
     template: str,
     raw_question: bool,
+    *,
+    task_type: str = "gsm8k",
 ) -> list[dict[str, Any]]:
-    """Load GSM8K records from `.jsonl`, `.parquet`, or a HF dataset directory."""
+    """Load evaluation records from `.jsonl`, `.parquet`, or a HF dataset directory."""
     files = resolve_dataset_files(dataset_path)
     raw_rows = iter_dataset_rows(files)
 
@@ -304,19 +425,23 @@ def load_gsm8k_dataset(
             prompt_text = str(obj["prompt"])
         elif "question" in obj and obj["question"] is not None:
             q_text = str(obj["question"]).strip()
+            choices = obj.get("choices")
+            if task_type == "mcq" and isinstance(choices, list) and choices:
+                choice_lines = "\n".join(f"{chr(ord('A') + i)}. {c}" for i, c in enumerate(choices))
+                q_text = f"{q_text}\n\n{choice_lines}"
             prompt_text = q_text if raw_question else template.format(question=q_text)
         else:
             raise SystemExit(f"{loc}: record must contain `question` or `prompt`")
 
         raw_gold = None
-        for key in ("answer", "gold", "expected", "target"):
+        for key in ("answer", "gold", "expected", "target", "label"):
             if key in obj and obj[key] is not None:
                 raw_gold = obj[key]
                 break
-        gold = extract_gold_answer(raw_gold)
+        gold = extract_gold_answer(raw_gold, task_type=task_type)
         if gold is None:
             raise SystemExit(
-                f"{loc}: could not parse numeric ground truth from `answer`/`gold`/`expected`/`target`"
+                f"{loc}: could not parse `{task_type}` ground truth from `answer`/`gold`/`expected`/`target`/`label`"
             )
 
         items.append({"id": rec_id, "prompt": prompt_text, "gold": gold})
@@ -328,15 +453,115 @@ def load_gsm8k_dataset(
     return items
 
 
+def load_gsm8k_dataset(
+    dataset_path: Path,
+    limit: int,
+    template: str,
+    raw_question: bool,
+) -> list[dict[str, Any]]:
+    """Backward-compatible wrapper for loading GSM8K datasets."""
+    return load_eval_dataset(dataset_path, limit, template, raw_question, task_type="gsm8k")
+
+
 def load_jsonl_records(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     records: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         line = line.strip()
-        if line:
-            records.append(json.loads(line))
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"{path}:{idx}: invalid JSON in JSONL file: {exc}") from exc
+        if isinstance(obj, dict):
+            records.append(obj)
     return records
+
+
+def provenance_path_for(out_jsonl: Path) -> Path:
+    return out_jsonl.with_name(f"{out_jsonl.name}.meta.json")
+
+
+def build_eval_provenance(
+    args: argparse.Namespace,
+    dataset_files: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Build deterministic provenance fingerprint for `--resume` mismatch guarding."""
+    manifest_sha = ""
+    if args.manifest is not None and args.manifest.is_file():
+        manifest_sha = sha256_file(args.manifest)
+    files_meta = (
+        [{"name": p.name, "size": p.stat().st_size} for p in dataset_files if p.is_file()]
+        if dataset_files
+        else []
+    )
+    return {
+        "schema_version": 1,
+        "mode": args.mode,
+        "task_type": getattr(args, "task_type", "gsm8k"),
+        "dataset": str(args.dataset) if args.dataset is not None else "",
+        "dataset_files": files_meta,
+        "prompts_jsonl": str(args.prompts_jsonl) if args.prompts_jsonl is not None else "",
+        "limit": int(args.limit),
+        "chat": bool(args.chat),
+        "no_think": bool(args.no_think),
+        "speculative": bool(args.speculative),
+        "model": str(args.model),
+        "api": str(args.api),
+        "target": str(args.target or ""),
+        "manifest": str(args.manifest) if args.manifest is not None else "",
+        "manifest_sha256": manifest_sha,
+        "kernels": str(args.kernels) if args.kernels is not None else "",
+        "weights": str(args.weights) if args.weights is not None else "",
+        "draft_weights": str(args.draft_weights) if args.draft_weights is not None else "",
+        "kew_cache": str(args.kew_cache) if args.kew_cache is not None else "",
+        "temperature": args.temperature,
+        "max_tokens": args.max_tokens,
+        "seed": args.seed,
+        "system": args.system,
+        "raw_question": bool(args.raw_question),
+        "prompt_template": str(args.prompt_template),
+        "reasoning_open": str(getattr(args, "reasoning_open", "<think>")),
+        "reasoning_close": str(getattr(args, "reasoning_close", "</think>")),
+    }
+
+
+def verify_or_write_resume_meta(
+    out_jsonl: Path,
+    provenance: dict[str, Any],
+    *,
+    resume: bool,
+) -> Path:
+    """Validate `.meta.json` when resuming a non-empty `--out-jsonl`; fail closed on mismatch."""
+    meta_path = provenance_path_for(out_jsonl)
+    has_existing = out_jsonl.is_file() and out_jsonl.stat().st_size > 0
+    if resume and has_existing:
+        if not meta_path.is_file():
+            raise SystemExit(
+                f"`--resume` refused: existing `{out_jsonl}` has no provenance sidecar `{meta_path}`. "
+                "Start a fresh `--out-jsonl` (without `--resume`) to avoid mixing stale outputs."
+            )
+        try:
+            saved = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            raise SystemExit(f"`--resume` refused: corrupt provenance sidecar `{meta_path}`: {exc}") from exc
+        if not isinstance(saved, dict):
+            raise SystemExit(f"`--resume` refused: invalid provenance sidecar `{meta_path}`")
+        diffs = [
+            f"{k} (saved={saved.get(k)!r}, current={v!r})"
+            for k, v in provenance.items()
+            if saved.get(k) != v
+        ]
+        if diffs:
+            raise SystemExit(
+                f"`--resume` provenance mismatch against `{meta_path}`:\n  - " + "\n  - ".join(diffs)
+            )
+        return meta_path
+
+    atomic_write_text(meta_path, json.dumps(provenance, indent=2, sort_keys=True) + "\n")
+    return meta_path
 
 
 def prepare_resume_jsonl(path: Path) -> tuple[list[dict[str, Any]], bool]:
@@ -408,11 +633,50 @@ def prepare_resume_jsonl(path: Path) -> tuple[list[dict[str, Any]], bool]:
     return records, needs_leading_newline
 
 
+def aggregate_throughput_and_spec_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate decode throughput, effective_tok_s, and speculative mean_accept_len."""
+    total_tok = sum(int(r.get("decode_tokens", 0)) for r in records)
+    total_decode_ms = sum(float(r.get("decode_ms", 0.0)) for r in records if float(r.get("decode_ms", 0.0)) > 0.0)
+    tps_vals = [float(r["decode_tok_s"]) for r in records if "decode_tok_s" in r]
+    mean_tps = (sum(tps_vals) / len(tps_vals)) if tps_vals else 0.0
+
+    eff_vals = [float(r["effective_tok_s"]) for r in records if float(r.get("effective_tok_s", 0.0)) > 0.0]
+    if total_decode_ms > 0.0 and total_tok > 0:
+        effective_tok_s = total_tok / (total_decode_ms / 1000.0)
+    elif eff_vals:
+        effective_tok_s = sum(eff_vals) / len(eff_vals)
+    else:
+        effective_tok_s = mean_tps
+
+    total_rounds = sum(int(r.get("speculative_rounds", 0)) for r in records)
+    total_accepted = sum(int(r.get("total_accepted_tokens", 0)) for r in records)
+    acc_vals = [float(r["mean_accept_len"]) for r in records if float(r.get("mean_accept_len", 0.0)) > 0.0]
+    if total_rounds > 0 and total_accepted > 0:
+        mean_accept = total_accepted / total_rounds
+    elif acc_vals:
+        mean_accept = sum(acc_vals) / len(acc_vals)
+    else:
+        mean_accept = 0.0
+
+    out: dict[str, Any] = {
+        "total_decode_tokens": total_tok,
+        "mean_decode_tok_s": round(mean_tps, 2),
+        "effective_tok_s": round(effective_tok_s, 2),
+    }
+    if mean_accept > 0.0:
+        out["mean_accept_len"] = round(mean_accept, 3)
+    return out
+
+
 def grade_dataset_records(
     dataset_items: list[dict[str, Any]],
     out_records: list[dict[str, Any]],
+    *,
+    task_type: str = "gsm8k",
+    reasoning_open: str = "<think>",
+    reasoning_close: str = "</think>",
 ) -> dict[str, Any]:
-    """Grade model outputs against GSM8K ground truth (ordered by dataset slice)."""
+    """Grade model outputs against dataset ground truth (ordered by dataset slice)."""
     by_id: dict[str, dict[str, Any]] = {}
     for rec in out_records:
         if "id" in rec:
@@ -435,48 +699,49 @@ def grade_dataset_records(
 
         matched_records.append(rec)
         gen_text = str(rec.get("generated_text") or "")
-        pred = extract_predicted_answer(gen_text)
+        reasoning_text = str(rec.get("reasoning_text") or "")
+        pred = extract_predicted_answer(
+            gen_text,
+            task_type=task_type,
+            reasoning_open=reasoning_open,
+            reasoning_close=reasoning_close,
+        )
         if pred is not None:
             extracted += 1
-        if numbers_equal(pred, item["gold"]):
+        if answers_equal(pred, item["gold"], task_type=task_type):
             correct += 1
         elif len(sample_failures) < 10:
             tail = gen_text[-240:] if len(gen_text) > 240 else gen_text
-            sample_failures.append(
-                {
-                    "id": item["id"],
-                    "gold": item["gold"],
-                    "pred": pred,
-                    "finish_reason": rec.get("finish_reason", ""),
-                    "decode_tokens": int(rec.get("decode_tokens", 0)),
-                    "tail": tail,
-                }
-            )
+            fail_entry: dict[str, Any] = {
+                "id": item["id"],
+                "gold": item["gold"],
+                "pred": pred,
+                "finish_reason": rec.get("finish_reason", ""),
+                "decode_tokens": int(rec.get("decode_tokens", 0)),
+                "tail": tail,
+            }
+            if reasoning_text:
+                fail_entry["reasoning_tail"] = (
+                    reasoning_text[-240:] if len(reasoning_text) > 240 else reasoning_text
+                )
+            sample_failures.append(fail_entry)
 
     total = len(dataset_items)
     completed = len(matched_records)
     accuracy = (correct / total) if total > 0 else 0.0
-    total_tok = sum(int(r.get("decode_tokens", 0)) for r in matched_records)
-    tps_vals = [float(r["decode_tok_s"]) for r in matched_records if "decode_tok_s" in r]
-    mean_tps = (sum(tps_vals) / len(tps_vals)) if tps_vals else 0.0
-    acc_vals = [float(r["mean_accept_len"]) for r in matched_records if float(r.get("mean_accept_len", 0.0)) > 0.0]
-    mean_accept = (sum(acc_vals) / len(acc_vals)) if acc_vals else 0.0
+    perf = aggregate_throughput_and_spec_metrics(matched_records)
 
-    metrics: dict[str, Any] = {
-        "dataset": "gsm8k",
+    return {
+        "dataset": task_type,
         "total": total,
         "completed": completed,
         "correct": correct,
         "extracted": extracted,
         "accuracy": round(accuracy, 4),
         "accuracy_pct": round(accuracy * 100.0, 2),
-        "total_decode_tokens": total_tok,
-        "mean_decode_tok_s": round(mean_tps, 2),
+        **perf,
         "sample_failures": sample_failures,
     }
-    if mean_accept > 0.0:
-        metrics["mean_accept_len"] = round(mean_accept, 3)
-    return metrics
 
 
 def prepare_batch_prompts_file(
@@ -496,7 +761,7 @@ def prepare_batch_prompts_file(
         return prompts_path
 
     if args.prompts_jsonl is None:
-        raise SystemExit("`--mode batch` requires `--dataset <gsm8k_dir_or_file>` or `--prompts-jsonl <path>`.")
+        raise SystemExit("`--mode batch` requires `--dataset <dir_or_file>` or `--prompts-jsonl <path>`.")
     if not args.prompts_jsonl.is_file():
         raise SystemExit(f"Input JSONL not found: {args.prompts_jsonl}")
 
@@ -516,19 +781,25 @@ def run_batch_mode(args: argparse.Namespace) -> dict[str, Any]:
     args.out.parent.mkdir(parents=True, exist_ok=True)
 
     dataset_items: list[dict[str, Any]] | None = None
+    dataset_files: list[Path] | None = None
     if args.dataset is not None:
-        dataset_items = load_gsm8k_dataset(
+        dataset_files = resolve_dataset_files(args.dataset)
+        dataset_items = load_eval_dataset(
             args.dataset,
             limit=args.limit,
             template=args.prompt_template,
             raw_question=args.raw_question,
+            task_type=args.task_type,
         )
 
     t0 = time.monotonic()
     if not args.score_only:
+        provenance = build_eval_provenance(args, dataset_files)
+        verify_or_write_resume_meta(out_jsonl, provenance, resume=bool(args.resume))
+
         prompts_path = prepare_batch_prompts_file(args, out_jsonl, dataset_items)
 
-        # Sensible deterministic defaults for GSM8K dataset runs when not explicitly overridden.
+        # Sensible deterministic defaults for dataset runs when not explicitly overridden.
         max_tokens = args.max_tokens if args.max_tokens is not None else (1024 if dataset_items is not None else None)
         temperature = (
             args.temperature if args.temperature is not None else (0.0 if dataset_items is not None else None)
@@ -571,10 +842,16 @@ def run_batch_mode(args: argparse.Namespace) -> dict[str, Any]:
                 cmd.extend([flag, str(val)])
 
         print("Running:", " ".join(cmd), file=sys.stderr)
-        subprocess.run(cmd, cwd=ROOT, check=True)
+        batch_timeout = args.timeout if (args.timeout is not None and args.timeout > 0) else None
+        try:
+            proc = subprocess.run(cmd, cwd=ROOT, timeout=batch_timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit(f"`kern-edge run` timed out after {batch_timeout}s") from exc
+        if proc.returncode != 0:
+            raise SystemExit(f"`kern-edge run` failed with exit code {proc.returncode}")
     else:
         if dataset_items is None:
-            raise SystemExit("`--score-only` requires `--dataset <gsm8k_dir_or_file>` and an existing `--out-jsonl`.")
+            raise SystemExit("`--score-only` requires `--dataset <dir_or_file>` and an existing `--out-jsonl`.")
         if not out_jsonl.is_file():
             raise SystemExit(f"`--score-only` requires an existing `--out-jsonl` file: {out_jsonl}")
 
@@ -588,41 +865,72 @@ def run_batch_mode(args: argparse.Namespace) -> dict[str, Any]:
             "limit": args.limit,
             "out_jsonl": str(out_jsonl),
             "elapsed_s": elapsed_s,
-            **grade_dataset_records(dataset_items, records),
+            **grade_dataset_records(
+                dataset_items,
+                records,
+                task_type=args.task_type,
+                reasoning_open=args.reasoning_open,
+                reasoning_close=args.reasoning_close,
+            ),
         }
     else:
-        total_tok = sum(int(r.get("decode_tokens", 0)) for r in records)
-        mean_tps = (
-            sum(float(r.get("decode_tok_s", 0.0)) for r in records) / len(records)
-            if records
-            else 0.0
-        )
+        perf = aggregate_throughput_and_spec_metrics(records)
         summary = {
             "mode": "batch",
             "prompts_jsonl": str(args.prompts_jsonl),
             "limit": args.limit,
             "out_jsonl": str(out_jsonl),
             "completed": len(records),
-            "total_decode_tokens": total_tok,
-            "mean_decode_tok_s": round(mean_tps, 2),
+            **perf,
             "elapsed_s": elapsed_s,
         }
 
-    args.out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(args.out, json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return summary
 
 
-def post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float) -> dict[str, Any]:
+def post_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout: float,
+    *,
+    max_retries: int = 4,
+    backoff_base: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """POST JSON with bounded exponential backoff on transient HTTP 429/503/connection errors."""
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    attempts = max(1, int(max_retries) + 1)
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _RETRYABLE_HTTP_CODES or attempt + 1 >= attempts:
+                raise
+            delay = backoff_base * (2**attempt)
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            exc.close()
+            if retry_after:
+                try:
+                    delay = min(30.0, max(0.0, float(retry_after)))
+                except ValueError:
+                    pass
+            sleep_fn(delay)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+            if attempt + 1 >= attempts:
+                raise
+            sleep_fn(backoff_base * (2**attempt))
+    raise RuntimeError(f"Unreachable retry exhaustion for {url}")
 
 
 def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     base_url = args.url.rstrip("/")
+    req_timeout = args.timeout if (args.timeout is not None and args.timeout > 0) else 120.0
 
     def _join_api(suffix: str) -> str:
         if base_url.endswith(suffix):
@@ -634,7 +942,8 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
     if args.lm_eval:
         if not shutil.which("lm_eval"):
             raise SystemExit("`lm_eval` not found on PATH; install optional `lm-eval` (`uv pip install 'lm-eval>=0.4'`).")
-        endpoint = _join_api("/v1/chat/completions")
+        is_completions = args.lm_eval_model == "local-completions"
+        endpoint = _join_api("/v1/completions" if is_completions else "/v1/chat/completions")
         model_args = (
             f"model={args.model},base_url={endpoint},"
             f"num_concurrent={args.concurrent},tokenized_requests=False"
@@ -642,31 +951,35 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
         cmd = [
             "lm_eval",
             "--model",
-            "local-chat-completions",
+            args.lm_eval_model,
             "--model_args",
             model_args,
             "--tasks",
             args.tasks,
             "--num_fewshot",
             str(args.num_fewshot),
-            "--apply_chat_template",
             "--output_path",
             str(args.out),
         ]
+        if not is_completions:
+            cmd.append("--apply_chat_template")
         if args.limit > 0:
             cmd.extend(["--limit", str(args.limit)])
         print("Running:", " ".join(cmd), file=sys.stderr)
         subprocess.run(cmd, cwd=ROOT, check=True)
-        return {"mode": "server", "lm_eval": True, "out": str(args.out)}
+        return {"mode": "server", "lm_eval": True, "lm_eval_model": args.lm_eval_model, "out": str(args.out)}
 
     dataset_items: list[dict[str, Any]] | None = None
+    dataset_files: list[Path] | None = None
     prompts: list[dict[str, Any]]
     if args.dataset is not None:
-        dataset_items = load_gsm8k_dataset(
+        dataset_files = resolve_dataset_files(args.dataset)
+        dataset_items = load_eval_dataset(
             args.dataset,
             limit=args.limit,
             template=args.prompt_template,
             raw_question=args.raw_question,
+            task_type=args.task_type,
         )
         prompts = [{"id": it["id"], "prompt": it["prompt"]} for it in dataset_items]
     elif args.prompts_jsonl is not None:
@@ -677,7 +990,7 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
             prompts = prompts[: args.limit]
     else:
         raise SystemExit(
-            "`--mode server` requires `--dataset <gsm8k_dir_or_file>`, `--prompts-jsonl <path>`, or `--lm-eval`."
+            "`--mode server` requires `--dataset <dir_or_file>`, `--prompts-jsonl <path>`, or `--lm-eval`."
         )
 
     out_jsonl = args.out_jsonl or args.out.with_suffix(".jsonl")
@@ -685,16 +998,19 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
 
     if args.score_only:
         if dataset_items is None:
-            raise SystemExit("`--score-only` requires `--dataset <gsm8k_dir_or_file>` and an existing `--out-jsonl`.")
+            raise SystemExit("`--score-only` requires `--dataset <dir_or_file>` and an existing `--out-jsonl`.")
         if not out_jsonl.is_file():
             raise SystemExit(f"`--score-only` requires an existing `--out-jsonl` file: {out_jsonl}")
         existing_records = load_jsonl_records(out_jsonl)
         needs_leading_newline = False
-    elif args.resume:
-        existing_records, needs_leading_newline = prepare_resume_jsonl(out_jsonl)
     else:
-        existing_records = []
-        needs_leading_newline = False
+        provenance = build_eval_provenance(args, dataset_files)
+        verify_or_write_resume_meta(out_jsonl, provenance, resume=bool(args.resume))
+        if args.resume:
+            existing_records, needs_leading_newline = prepare_resume_jsonl(out_jsonl)
+        else:
+            existing_records = []
+            needs_leading_newline = False
 
     done_ids = {canonical_id_key(r["id"]) for r in existing_records if "id" in r}
 
@@ -719,6 +1035,8 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
                 eff_seed = item.get("seed") if item.get("seed") is not None else args.seed
                 eff_no_think = bool(item.get("no_think", args.no_think))
 
+                req_t0 = time.monotonic()
+                reasoning_text = ""
                 if args.api == "anthropic":
                     endpoint = _join_api("/v1/messages")
                     headers = {
@@ -737,10 +1055,22 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
                         payload["seed"] = int(eff_seed)
                     if eff_no_think:
                         payload["thinking"] = {"type": "disabled"}
-                    resp = post_json(endpoint, payload, headers, timeout=args.timeout)
+                    resp = post_json(
+                        endpoint,
+                        payload,
+                        headers,
+                        timeout=req_timeout,
+                        max_retries=args.max_retries,
+                        backoff_base=args.retry_backoff,
+                    )
                     blocks = resp.get("content", [])
                     generated_text = "".join(
                         str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+                    )
+                    reasoning_text = "".join(
+                        str(b.get("thinking") or "")
+                        for b in blocks
+                        if isinstance(b, dict) and b.get("type") == "thinking"
                     )
                     finish_reason = str(resp.get("stop_reason") or "")
                     decode_tokens = int(resp.get("usage", {}).get("output_tokens", 0))
@@ -761,19 +1091,33 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
                         payload["seed"] = int(eff_seed)
                     if eff_no_think:
                         payload["enable_thinking"] = False
-                    resp = post_json(endpoint, payload, headers, timeout=args.timeout)
+                    resp = post_json(
+                        endpoint,
+                        payload,
+                        headers,
+                        timeout=req_timeout,
+                        max_retries=args.max_retries,
+                        backoff_base=args.retry_backoff,
+                    )
                     choices = resp.get("choices", [])
                     msg = choices[0].get("message", {}) if choices else {}
                     generated_text = str(msg.get("content") or "")
+                    reasoning_text = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
                     finish_reason = str(choices[0].get("finish_reason") or "") if choices else ""
                     decode_tokens = int(resp.get("usage", {}).get("completion_tokens", 0))
 
-                rec = {
+                req_ms = round((time.monotonic() - req_t0) * 1000.0, 2)
+                rec: dict[str, Any] = {
                     "id": rec_id,
                     "generated_text": generated_text,
                     "finish_reason": finish_reason,
                     "decode_tokens": decode_tokens,
+                    "decode_ms": req_ms,
                 }
+                if req_ms > 0.0 and decode_tokens > 0:
+                    rec["decode_tok_s"] = round(decode_tokens / (req_ms / 1000.0), 2)
+                if reasoning_text:
+                    rec["reasoning_text"] = reasoning_text
                 fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 fout.flush()
 
@@ -790,9 +1134,16 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
             "limit": args.limit,
             "out_jsonl": str(out_jsonl),
             "elapsed_s": elapsed_s,
-            **grade_dataset_records(dataset_items, records),
+            **grade_dataset_records(
+                dataset_items,
+                records,
+                task_type=args.task_type,
+                reasoning_open=args.reasoning_open,
+                reasoning_close=args.reasoning_close,
+            ),
         }
     else:
+        perf = aggregate_throughput_and_spec_metrics(records)
         summary = {
             "mode": "server",
             "api": args.api,
@@ -800,25 +1151,32 @@ def run_server_mode(args: argparse.Namespace) -> dict[str, Any]:
             "model": args.model,
             "limit": args.limit,
             "completed": len(records),
+            **perf,
             "out_jsonl": str(out_jsonl),
             "elapsed_s": elapsed_s,
         }
 
-    args.out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(args.out, json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return summary
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
-        description="Level 2 evaluation runner with built-in progressive GSM8K grading (offline batch or live server)."
+        description="Level 2 evaluation runner with built-in GSM8K/MCQ/exact grading (offline batch or live server)."
     )
     ap.add_argument("--mode", choices=("batch", "server"), default="batch", help="Execution mode")
+    ap.add_argument(
+        "--task-type",
+        choices=("gsm8k", "mcq", "exact"),
+        default="gsm8k",
+        help="Built-in grading schema for `--dataset` (default: gsm8k)",
+    )
     ap.add_argument(
         "--dataset",
         type=Path,
         default=None,
-        help="GSM8K dataset path (`.jsonl`, `.parquet`, or HF dataset directory) for built-in accuracy grading",
+        help="Dataset path (`.jsonl`, `.parquet`, or HF dataset directory) for built-in accuracy grading",
     )
     ap.add_argument("--prompts-jsonl", type=Path, default=None, help="Raw input prompts JSONL file")
     ap.add_argument("--out-jsonl", type=Path, default=None, help="Output generations JSONL file")
@@ -831,16 +1189,18 @@ def main() -> None:
     )
     ap.add_argument(
         "--prompt-template",
-        default=DEFAULT_GSM8K_TEMPLATE,
-        help="Format string with `{question}` when converting GSM8K `question` fields",
+        default=None,
+        help="Format string with `{question}` when converting dataset `question` fields",
     )
     ap.add_argument(
         "--raw-question",
         action="store_true",
         help="Send dataset `question` verbatim without wrapping in `--prompt-template`",
     )
+    ap.add_argument("--reasoning-open", default="<think>", help="Opening reasoning delimiter (default: <think>)")
+    ap.add_argument("--reasoning-close", default="</think>", help="Closing reasoning delimiter (default: </think>)")
     ap.add_argument("--system", default=None, help="Optional system prompt")
-    ap.add_argument("--resume", action="store_true", help="Resume interrupted run skipping completed IDs")
+    ap.add_argument("--resume", action="store_true", help="Resume interrupted run skipping completed IDs (provenance-checked)")
     ap.add_argument(
         "--score-only",
         action="store_true",
@@ -851,6 +1211,18 @@ def main() -> None:
         type=float,
         default=None,
         help="Optional accuracy floor in [0.0, 1.0]; exit non-zero if accuracy < min-accuracy",
+    )
+    ap.add_argument(
+        "--min-accept-len",
+        type=float,
+        default=None,
+        help="Optional Layer-2 speculative mean_accept_len floor; exit non-zero if below",
+    )
+    ap.add_argument(
+        "--min-effective-tok-s",
+        type=float,
+        default=None,
+        help="Optional Layer-2 effective_tok_s floor; exit non-zero if below",
     )
     ap.add_argument("--chat", action="store_true", help="Apply HF chat template in batch mode")
     ap.add_argument("--no-think", action="store_true", help="Disable thinking mode (batch and server modes)")
@@ -871,16 +1243,37 @@ def main() -> None:
     ap.add_argument("--temperature", type=float, default=None, help="Sampling temperature (0 = greedy)")
     ap.add_argument("--seed", type=int, default=None, help="Sampling seed")
     ap.add_argument("--kern-edge-bin", default="", help="Optional path to `kern-edge` binary")
-    # Server mode options
+    # Server mode & retry options
     ap.add_argument("--url", default="http://127.0.0.1:8000", help="Base URL of `kern-edge serve`")
     ap.add_argument("--api", choices=("openai", "anthropic"), default="openai", help="HTTP endpoint schema")
     ap.add_argument("--model", default="default", help="Model name sent to server API")
-    ap.add_argument("--timeout", type=float, default=120.0, help="HTTP request timeout in seconds")
+    ap.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Timeout in seconds (per HTTP request in server mode [default 120s]; subprocess limit in batch mode)",
+    )
+    ap.add_argument("--max-retries", type=int, default=4, help="Max HTTP retries on 429/503/connection errors")
+    ap.add_argument("--retry-backoff", type=float, default=0.5, help="Initial HTTP retry backoff in seconds")
     ap.add_argument("--lm-eval", action="store_true", help="Delegate to optional `lm_eval` against OpenAI endpoint")
+    ap.add_argument(
+        "--lm-eval-model",
+        choices=("local-chat-completions", "local-completions"),
+        default="local-chat-completions",
+        help="lm-eval model backend (default: local-chat-completions)",
+    )
     ap.add_argument("--tasks", default="gsm8k", help="lm-eval task list")
     ap.add_argument("--num-fewshot", type=int, default=8, help="lm-eval few-shot count")
     ap.add_argument("--concurrent", type=int, default=1, help="Concurrent HTTP requests for lm-eval")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+
+    if args.prompt_template is None:
+        if args.task_type == "mcq":
+            args.prompt_template = DEFAULT_MCQ_TEMPLATE
+        elif args.task_type == "exact":
+            args.prompt_template = "{question}"
+        else:
+            args.prompt_template = DEFAULT_GSM8K_TEMPLATE
 
     # Resolve all CLI Path args before spawning subprocesses with cwd=ROOT.
     for attr in (
@@ -918,8 +1311,22 @@ def main() -> None:
         acc = float(summary["accuracy"])
         if acc < args.min_accuracy:
             raise SystemExit(
-                f"GSM8K accuracy {acc:.4f} ({summary['correct']}/{summary['total']}) "
+                f"{args.task_type} accuracy {acc:.4f} ({summary['correct']}/{summary['total']}) "
                 f"is below --min-accuracy {args.min_accuracy:.4f}"
+            )
+
+    if args.min_accept_len is not None:
+        accept = float(summary.get("mean_accept_len", 0.0))
+        if accept < args.min_accept_len:
+            raise SystemExit(
+                f"mean_accept_len {accept:.3f} is below --min-accept-len {args.min_accept_len:.3f}"
+            )
+
+    if args.min_effective_tok_s is not None:
+        eff_tps = float(summary.get("effective_tok_s", 0.0))
+        if eff_tps < args.min_effective_tok_s:
+            raise SystemExit(
+                f"effective_tok_s {eff_tps:.2f} is below --min-effective-tok-s {args.min_effective_tok_s:.2f}"
             )
 
 

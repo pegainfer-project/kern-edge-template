@@ -4,9 +4,10 @@
 Reads `kernels.toml` and builds:
   - CUDA `.cu` modules -> reproducible `.cubin` via two-stage PTX `.file`-prefix stripping,
     `cuobjdump -res-usage`, entry verification, and per-arch forbidden-SASS checks.
-  - Host C/C++ `cpu_cabi` modules -> `.so` linked against `<kern_edge_cpu_abi.h>`,
-    with mandatory `nm -D` symbol checks (`kern_edge_cpu_abi_version` + declared entries)
-    and per-ISA `objdump -d` forbidden-instruction checks.
+  - Host C/C++ `cpu_cabi` modules -> reproducible `.so` linked against `<kern_edge_cpu_abi.h>`,
+    with `-ffile-prefix-map` / `-fdebug-prefix-map`, mandatory `nm -D` symbol checks
+    (`kern_edge_cpu_abi_version` + declared entries), and per-ISA `objdump -d`
+    instruction-column forbidden-ISA checks.
 
 Outputs:
   - `build/<gpu_arch>-<cpu_isa>/build_index.json`
@@ -21,6 +22,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -33,13 +35,120 @@ if _SCRIPTS_DIR not in sys.path:
 
 from _common import (  # noqa: E402
     ROOT,
+    atomic_copy_file,
+    atomic_write_text,
     check_git_submodule,
     find_include_dir,
+    is_host_compatible_isa,
     load_toml,
     resolve_targets,
     sha256_file,
     tomllib,
 )
+
+_OBJDUMP_INST_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+(?:(?:[0-9a-fA-F]{2}\s+)+|[0-9a-fA-F]{8}\s+)\s*(.+?)\s*$"
+)
+_ARCH_ACCEL_RE = re.compile(r"^(sm_\d+)a$")
+
+_STAGE2_SINGLE_FLAGS = frozenset(
+    {
+        "-lineinfo",
+        "-G",
+        "--use_fast_math",
+        "-use_fast_math",
+        "--extra-device-vectorization",
+        "-extra-device-vectorization",
+    }
+)
+_STAGE2_PREFIX_FLAGS = (
+    "-O",
+    "-maxrregcount=",
+    "--maxrregcount=",
+    "-Xptxas=",
+    "--ptxas-options=",
+    "--fmad=",
+    "-fmad=",
+    "--ftz=",
+    "-ftz=",
+    "--prec-div=",
+    "-prec-div=",
+    "--prec-sqrt=",
+    "-prec-sqrt=",
+    "--dlcm=",
+    "-dlcm=",
+    "--dscm=",
+    "-dscm=",
+)
+_STAGE2_PAIR_FLAGS = frozenset(
+    {
+        "-maxrregcount",
+        "--maxrregcount",
+        "-Xptxas",
+        "--ptxas-options",
+        "--fmad",
+        "-fmad",
+        "--ftz",
+        "-ftz",
+        "--prec-div",
+        "-prec-div",
+        "--prec-sqrt",
+        "-prec-sqrt",
+        "--dlcm",
+        "-dlcm",
+        "--dscm",
+        "-dscm",
+    }
+)
+
+
+def base_sm_arch(arch: str) -> str:
+    """Map accelerated `*a` SM arch (e.g. `sm_90a`, `sm_121a`) to its base arch (`sm_90`, `sm_121`)."""
+    m = _ARCH_ACCEL_RE.match(arch.strip())
+    return m.group(1) if m else arch.strip()
+
+
+def resolve_arch_overrides(arch_overrides: dict[str, Any], arch: str) -> list[str]:
+    """Merge base SM arch overrides with exact `*a` arch overrides without duplicates."""
+    base = base_sm_arch(arch)
+    merged: list[str] = []
+    if base != arch:
+        merged.extend(str(f) for f in arch_overrides.get(base, []))
+    for fl in arch_overrides.get(arch, []):
+        s = str(fl)
+        if s not in merged:
+            merged.append(s)
+    return merged
+
+
+def resolve_forbidden_sass(forbidden_cfg: dict[str, Any], arch: str) -> list[str]:
+    """Resolve forbidden SASS regexes for `arch`, falling back to base SM arch for `*a` targets."""
+    if arch in forbidden_cfg:
+        return [str(p) for p in forbidden_cfg[arch]]
+    base = base_sm_arch(arch)
+    if base != arch and base in forbidden_cfg:
+        return [str(p) for p in forbidden_cfg[base]]
+    return []
+
+
+def extract_stage2_asm_flags(flags: list[str]) -> list[str]:
+    """Propagate optimization, register, ptxas, math, and cache flags to stage-2 `nvcc -cubin`."""
+    asm_flags: list[str] = []
+    i = 0
+    while i < len(flags):
+        fl = str(flags[i])
+        if fl in _STAGE2_SINGLE_FLAGS or fl.startswith(_STAGE2_PREFIX_FLAGS):
+            asm_flags.append(fl)
+        elif fl in _STAGE2_PAIR_FLAGS and i + 1 < len(flags):
+            asm_flags.extend([fl, str(flags[i + 1])])
+            i += 1
+        i += 1
+    return asm_flags
+
+
+def _looks_like_cross_compiler(compiler: str) -> bool:
+    name = Path(compiler).name.lower()
+    return any(tok in name for tok in ("aarch64-", "arm64-", "x86_64-", "amd64-", "-linux-gnu-"))
 
 
 def verify_abi_header(include_dir: Path, expected_abi: int) -> None:
@@ -143,17 +252,18 @@ def input_fingerprint(
     return h.hexdigest()
 
 
-def inspect_cubin(cubin_path: Path, cuobjdump: str) -> dict[str, dict[str, int]]:
+def inspect_cubin(cubin_path: Path, cuobjdump: str, timeout: float = 60.0) -> dict[str, dict[str, int]]:
     proc = subprocess.run(
         [cuobjdump, "-res-usage", str(cubin_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(
-            f"`{cuobjdump} -res-usage {cubin_path}` failed:\n{proc.stderr}"
-        )
+        raise RuntimeError(f"`{cuobjdump} -res-usage {cubin_path}` failed:\n{proc.stderr}")
     entries: dict[str, dict[str, int]] = {}
     cur: str | None = None
     for line in proc.stdout.splitlines():
@@ -181,6 +291,7 @@ def check_forbidden_sass(
     patterns: list[str],
     mod_name: str,
     arch: str,
+    timeout: float = 60.0,
 ) -> None:
     if not patterns:
         return
@@ -188,6 +299,9 @@ def check_forbidden_sass(
         [cuobjdump, "-sass", str(cubin_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
         check=False,
     )
     if proc.returncode != 0:
@@ -201,11 +315,20 @@ def check_forbidden_sass(
             )
 
 
-def check_cpu_symbols(so_path: Path, nm: str, required_entries: list[str], mod_name: str) -> list[str]:
+def check_cpu_symbols(
+    so_path: Path,
+    nm: str,
+    required_entries: list[str],
+    mod_name: str,
+    timeout: float = 60.0,
+) -> list[str]:
     proc = subprocess.run(
         [nm, "-D", "--defined-only", str(so_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
         check=False,
     )
     if proc.returncode != 0:
@@ -227,12 +350,29 @@ def check_cpu_symbols(so_path: Path, nm: str, required_entries: list[str], mod_n
     return sorted(exported)
 
 
+def extract_objdump_instructions(disasm_text: str) -> list[str]:
+    """Extract only decoded instruction mnemonics/operands from `objdump -d`, ignoring symbol labels."""
+    insts: list[str] = []
+    for line in disasm_text.splitlines():
+        m = _OBJDUMP_INST_RE.match(line)
+        if not m:
+            continue
+        inst = m.group(1)
+        # Strip trailing `# <comment>` or `<symbol_name>` branch annotations to prevent false positives.
+        inst = inst.split("#", 1)[0]
+        inst = re.sub(r"<[^>]+>", "", inst).strip()
+        if inst:
+            insts.append(inst)
+    return insts
+
+
 def check_forbidden_cpu_isa(
     so_path: Path,
     objdump: str,
     patterns: list[str],
     mod_name: str,
     cpu_isa: str,
+    timeout: float = 60.0,
 ) -> None:
     if not patterns:
         return
@@ -240,12 +380,16 @@ def check_forbidden_cpu_isa(
         [objdump, "-d", str(so_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
         check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"`{objdump} -d {so_path}` failed:\n{proc.stderr}")
+    instructions = "\n".join(extract_objdump_instructions(proc.stdout))
     for pat in patterns:
-        m = re.search(pat, proc.stdout)
+        m = re.search(pat, instructions)
         if m:
             raise RuntimeError(
                 f"Forbidden CPU instruction matching `{pat}` (`{m.group(0)}`) "
@@ -256,8 +400,25 @@ def check_forbidden_cpu_isa(
 def stage_binary(src: Path, dst: Path, digest: str) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if not dst.is_file() or sha256_file(dst) != digest:
-        shutil.copyfile(src, dst)
+        atomic_copy_file(src, dst)
     return dst
+
+
+def load_build_index(index_path: Path) -> dict[str, Any]:
+    """Load previous `build_index.json` modules map, recovering cleanly on corruption."""
+    if not index_path.is_file():
+        return {}
+    try:
+        raw = json.loads(index_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("modules"), dict):
+            raise ValueError("missing `modules` object")
+        return dict(raw["modules"])
+    except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
+        print(
+            f"WARNING: ignoring corrupt build index `{index_path}` ({exc}); rebuilding from scratch.",
+            file=sys.stderr,
+        )
+        return {}
 
 
 def build_cuda_module(
@@ -278,9 +439,9 @@ def build_cuda_module(
         raise FileNotFoundError(f"Missing CUDA kernel source: {rel_src}")
 
     cuda_flags_cfg = cfg.get("cuda_flags", {})
-    flags = list(cuda_flags_cfg.get("common", ["-std=c++17", "-O3", "-lineinfo"]))
-    flags.extend(cuda_flags_cfg.get("arch_overrides", {}).get(arch, []))
-    flags.extend(spec.get("extra_flags", []))
+    flags = [str(f) for f in cuda_flags_cfg.get("common", ["-std=c++17", "-O3", "-lineinfo"])]
+    flags.extend(resolve_arch_overrides(cuda_flags_cfg.get("arch_overrides", {}), arch))
+    flags.extend(str(f) for f in spec.get("extra_flags", []))
     for define in spec.get("defines", []):
         flags.append(f"-D{define}")
 
@@ -309,18 +470,7 @@ def build_cuda_module(
         str(out_ptx.relative_to(ROOT)),
         rel_src,
     ]
-    asm_flags: list[str] = []
-    i = 0
-    while i < len(flags):
-        fl = flags[i]
-        if fl in ("-lineinfo", "-G") or fl.startswith(("-O", "-maxrregcount=", "--maxrregcount=")):
-            asm_flags.append(fl)
-        elif fl in ("-maxrregcount", "--maxrregcount", "-Xptxas", "--ptxas-options") and i + 1 < len(flags):
-            asm_flags.extend([fl, flags[i + 1]])
-            i += 1
-        elif fl.startswith(("-Xptxas=", "--ptxas-options=")):
-            asm_flags.append(fl)
-        i += 1
+    asm_flags = extract_stage2_asm_flags(flags)
 
     cubin_cmd = [
         nvcc,
@@ -334,7 +484,7 @@ def build_cuda_module(
     ]
 
     declared_entries = [str(e) for e in spec.get("entries", [])]
-    forbidden_sass = [str(p) for p in cuda_flags_cfg.get("forbidden_sass", {}).get(arch, [])]
+    forbidden_sass = resolve_forbidden_sass(cuda_flags_cfg.get("forbidden_sass", {}), arch)
     forbidden_sass.extend(str(p) for p in spec.get("forbidden_sass", []))
 
     fp = input_fingerprint(
@@ -358,7 +508,15 @@ def build_cuda_module(
         rec["artifact"] = str(staged_path.relative_to(ROOT))
         return name, rec
 
-    proc1 = subprocess.run(ptx_cmd, cwd=ROOT, capture_output=True, text=True)
+    proc1 = subprocess.run(
+        ptx_cmd,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=600.0,
+    )
     if proc1.returncode != 0:
         ptxas_log.write_text(proc1.stderr, encoding="utf-8")
         raise RuntimeError(f"nvcc -ptx failed for `{name}`:\n{proc1.stdout}\n{proc1.stderr}")
@@ -376,7 +534,15 @@ def build_cuda_module(
     if ptx_clean != ptx_text:
         out_ptx.write_text(ptx_clean, encoding="utf-8", errors="surrogateescape")
 
-    proc2 = subprocess.run(cubin_cmd, cwd=ROOT, capture_output=True, text=True)
+    proc2 = subprocess.run(
+        cubin_cmd,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=600.0,
+    )
     ptxas_log.write_text(proc1.stderr + proc2.stderr, encoding="utf-8")
     if proc2.returncode != 0:
         raise RuntimeError(f"nvcc -cubin failed for `{name}`:\n{proc2.stdout}\n{proc2.stderr}")
@@ -437,13 +603,29 @@ def build_cpu_module(
     compiler = cxx if is_cpp else cc
     std_flag = "-std=c++17" if is_cpp else "-std=c11"
 
+    if not is_host_compatible_isa(cpu_isa) and not _looks_like_cross_compiler(compiler):
+        raise RuntimeError(
+            f"Target CPU ISA `{cpu_isa}` is incompatible with host `{platform.machine()}` "
+            f"using native compiler `{compiler}` (pass a cross-compiler via `--cc`/`--cxx` or use a host-compatible `--cpu-isa`)."
+        )
+
     cpu_flags_cfg = cfg.get("cpu_flags", {})
-    flags = list(cpu_flags_cfg.get("common", ["-O3", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"]))
-    isa_flags = list(cpu_flags_cfg.get("isa", {}).get(cpu_isa, []))
+    flags = [str(f) for f in cpu_flags_cfg.get("common", ["-O3", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"])]
+    isa_flags = [str(f) for f in cpu_flags_cfg.get("isa", {}).get(cpu_isa, [])]
     flags.extend(isa_flags)
-    flags.extend(spec.get("extra_flags", []))
+    flags.extend(str(f) for f in spec.get("extra_flags", []))
     for define in spec.get("defines", []):
         flags.append(f"-D{define}")
+
+    # Remap clone/include absolute paths so `.so` SHA-256 is reproducible across directories.
+    root_resolved = ROOT.resolve()
+    inc_resolved = include_dir.resolve()
+    repro_flags = [
+        f"-ffile-prefix-map={root_resolved}=.",
+        f"-fdebug-prefix-map={root_resolved}=.",
+        f"-ffile-prefix-map={inc_resolved}=include",
+        f"-fdebug-prefix-map={inc_resolved}=include",
+    ]
 
     inc_flags = [f"-I{include_dir}"]
     spec_inc_dirs: list[Path] = []
@@ -459,6 +641,7 @@ def build_cpu_module(
         compiler,
         std_flag,
         *flags,
+        *repro_flags,
         *inc_flags,
         rel_src,
         "-o",
@@ -491,7 +674,15 @@ def build_cpu_module(
         rec["artifact"] = str(staged_path.relative_to(ROOT))
         return name, rec
 
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    proc = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300.0,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"{compiler} failed for `{name}`:\n{proc.stdout}\n{proc.stderr}")
 
@@ -626,16 +817,16 @@ def pin_hashes(
                 f"expected {digest}, got {got_sha!r}"
             )
 
-    path.write_text(text, encoding="utf-8")
+    atomic_write_text(path, text)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Build CUDA (.cubin) and CPU (cpu_cabi .so) kernels.")
     ap.add_argument("--machine", type=Path, default=None, help="Optional machine.toml path")
-    ap.add_argument("--arch", default="", help="Target CUDA SM architecture (e.g. sm_89, sm_120)")
+    ap.add_argument("--arch", default="", help="Target CUDA SM architecture (e.g. sm_89, sm_120, sm_121)")
     ap.add_argument("--cpu-isa", default="", help="Target host CPU ISA tier (e.g. avx512_vnni, avx2, neon)")
     ap.add_argument("--include-dir", default="", help="Directory containing kern_edge_cpu_abi.h")
-    ap.add_argument("--gpu", type=int, default=0, help="GPU index used when probing nvidia-smi")
+    ap.add_argument("--gpu", type=int, default=0, help="GPU index used when probing nvidia-smi or machine.toml [[gpus]]")
     ap.add_argument("--nvcc", default="", help="Optional nvcc binary path")
     ap.add_argument("--cuobjdump", default="", help="Optional cuobjdump binary path")
     ap.add_argument("--cc", default="", help="Optional host C compiler path")
@@ -647,12 +838,10 @@ def main() -> None:
     ap.add_argument("--pin", action="store_true", help="Write built SHA-256 hashes into kernels.toml")
     ap.add_argument("--verify-sha", action="store_true", help="Fail if built SHA-256 != kernels.toml pin")
     ap.add_argument("--only", nargs="*", help="Build only named kernel modules")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     cfg = load_toml(ROOT / "kernels.toml")
     toolchain = cfg.get("toolchain", {})
-    gpu_arch, cpu_isa = resolve_targets(args.machine, args.arch, args.cpu_isa, args.gpu)
-    target_triple = f"{gpu_arch}-{cpu_isa}"
 
     check_upstreams(cfg)
 
@@ -673,10 +862,33 @@ def main() -> None:
         cuda_specs = {k: v for k, v in cuda_specs.items() if k in only_set}
         cpu_specs = {k: v for k, v in cpu_specs.items() if k in only_set}
 
+    need_gpu = bool(cuda_specs)
+    gpu_arch, cpu_isa = resolve_targets(
+        args.machine,
+        args.arch,
+        args.cpu_isa,
+        args.gpu,
+        need_gpu=need_gpu,
+        probe_gpu=need_gpu,
+    )
+    eff_gpu_tag = gpu_arch or "cpu"
+    target_triple = f"{eff_gpu_tag}-{cpu_isa}"
+
     nvcc = args.nvcc or find_tool("nvcc", "NVCC", cuda_tool=True) if cuda_specs else ""
     cuobjdump = args.cuobjdump or find_tool("cuobjdump", "CUOBJDUMP", cuda_tool=True) if cuda_specs else ""
     if cuda_specs and toolchain.get("nvcc"):
-        nvcc_ver = subprocess.check_output([nvcc, "--version"], text=True)
+        ver_proc = subprocess.run(
+            [nvcc, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30.0,
+            check=False,
+        )
+        if ver_proc.returncode != 0:
+            raise SystemExit(f"`{nvcc} --version` failed:\n{ver_proc.stderr}")
+        nvcc_ver = ver_proc.stdout
         if toolchain["nvcc"] not in nvcc_ver:
             raise SystemExit(f"nvcc version `{toolchain['nvcc']}` not found in:\n{nvcc_ver}")
 
@@ -697,11 +909,7 @@ def main() -> None:
     artifacts_dir.mkdir(parents=True, exist_ok=True)
 
     index_path = build_dir / "build_index.json"
-    prev_index = (
-        json.loads(index_path.read_text(encoding="utf-8")).get("modules", {})
-        if index_path.is_file()
-        else {}
-    )
+    prev_index = load_build_index(index_path)
 
     modules: dict[str, dict[str, Any]] = dict(prev_index) if args.only else {}
     built_modules: dict[str, dict[str, Any]] = {}
@@ -789,13 +997,13 @@ def main() -> None:
 
     index_doc = {
         "schema_version": 1,
-        "gpu_arch": gpu_arch,
+        "gpu_arch": eff_gpu_tag,
         "cpu_isa": cpu_isa,
         "target_triple": target_triple,
         "artifacts_dir": str(artifacts_dir.relative_to(ROOT)),
         "modules": dict(sorted(modules.items())),
     }
-    index_path.write_text(json.dumps(index_doc, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(index_path, json.dumps(index_doc, indent=2) + "\n")
     print(
         f"Built {len(modules)} module(s) for {target_triple} -> "
         f"{artifacts_dir.relative_to(ROOT)} (index: {index_path.relative_to(ROOT)})"

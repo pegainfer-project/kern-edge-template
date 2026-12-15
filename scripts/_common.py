@@ -1,8 +1,10 @@
 """Shared stdlib-only helpers for kern-edge model repository scripts and tests.
 
-Provides TOML loading, SHA-256 hashing, CUDA/CPU target detection and precedence
-resolution (`CLI > env > machine.toml > model.toml > probe`), `kern-edge` binary
-and `kern_edge_cpu_abi.h` discovery, and git submodule verification.
+Requires Python >= 3.11 (stdlib `tomllib`). Provides TOML loading, atomic file writes,
+SHA-256 hashing, `[geometry]` profile inheritance, CUDA/CPU target detection and
+precedence resolution (`CLI > env > machine.toml > model.toml > probe`) with multi-GPU
+`[[gpus]]` support, fail-closed `kern-edge` binary / `kern_edge_cpu_abi.h` discovery,
+and `.gitmodules` / git submodule verification.
 """
 
 from __future__ import annotations
@@ -11,14 +13,12 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
+import tempfile
+import tomllib
 from typing import Any
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
-    import tomli as tomllib  # type: ignore[no-redef]
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -58,13 +58,95 @@ def load_toml(path: Path) -> dict[str, Any]:
     return tomllib.loads(path.read_text(encoding="utf-8"))
 
 
-def detect_cuda_arch(gpu_index: int = 0, *, check_env: bool = True) -> str:
+def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    """Atomically write `text` to `path` via same-dir tempfile -> fsync -> os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as fout:
+            fout.write(text)
+            fout.flush()
+            os.fsync(fout.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_copy_file(src: Path, dst: Path) -> None:
+    """Atomically copy `src` to `dst` via same-dir tempfile -> fsync -> os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with src.open("rb") as fin, os.fdopen(fd, "wb") as fout:
+            shutil.copyfileobj(fin, fout)
+            fout.flush()
+            os.fsync(fout.fileno())
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def resolve_profile_config(model_cfg: dict[str, Any], profile_name: str) -> dict[str, Any]:
+    """Merge shared `[geometry]` with `[profiles.<profile_name>]` deltas.
+
+    Preserves full backward compatibility with derived repos that declare geometry keys
+    directly inside `[profiles.<profile_name>]` (with or without a `[geometry]` table).
+    """
+    profiles = model_cfg.get("profiles", {})
+    if not isinstance(profiles, dict) or profile_name not in profiles:
+        avail = ", ".join(sorted(profiles)) if isinstance(profiles, dict) else "<none>"
+        raise SystemExit(f"Unknown profile `{profile_name}` in model.toml (available: {avail}).")
+    raw_prof = profiles[profile_name]
+    if not isinstance(raw_prof, dict):
+        raise SystemExit(f"Profile `{profile_name}` in model.toml must be a table.")
+
+    raw_geom = model_cfg.get("geometry", {})
+    merged: dict[str, Any] = dict(raw_geom) if isinstance(raw_geom, dict) else {}
+    merged.update(raw_prof)
+
+    # Normalize context keys across `[geometry]` (`serve_max_context`/`native_max_context`)
+    # and legacy per-profile `max_context`.
+    if "max_context" in raw_prof and "serve_max_context" not in raw_prof:
+        serve_ctx = raw_prof["max_context"]
+    else:
+        serve_ctx = merged.get("serve_max_context", merged.get("max_context", merged.get("native_max_context", 8192)))
+    native_ctx = merged.get("native_max_context", serve_ctx)
+
+    merged["serve_max_context"] = serve_ctx
+    merged["native_max_context"] = native_ctx
+    merged["max_context"] = serve_ctx
+    return merged
+
+
+def resolve_machine_gpu(machine_cfg: dict[str, Any], gpu_index: int = 0) -> dict[str, Any]:
+    """Select GPU entry for `gpu_index` from `machine.toml` (`[[gpus]]` first, then `[gpu]`)."""
+    gpus = machine_cfg.get("gpus")
+    if isinstance(gpus, list) and gpus:
+        for idx, entry in enumerate(gpus):
+            if not isinstance(entry, dict):
+                continue
+            entry_idx = entry.get("index", idx)
+            if isinstance(entry_idx, int) and not isinstance(entry_idx, bool) and entry_idx == gpu_index:
+                return entry
+    gpu = machine_cfg.get("gpu")
+    if isinstance(gpu, dict):
+        entry_idx = gpu.get("index", 0)
+        if gpu_index == 0 or (isinstance(entry_idx, int) and not isinstance(entry_idx, bool) and entry_idx == gpu_index):
+            return gpu
+    return {}
+
+
+def detect_cuda_arch(gpu_index: int = 0, *, check_env: bool = True, timeout: float = 30.0) -> str:
     if check_env:
         env_arch = os.environ.get("KERN_EDGE_CUDA_ARCH", "").strip()
         if env_arch:
             return env_arch
     try:
-        out = subprocess.check_output(
+        proc = subprocess.run(
             [
                 "nvidia-smi",
                 "--query-gpu=compute_cap",
@@ -72,15 +154,27 @@ def detect_cuda_arch(gpu_index: int = 0, *, check_env: bool = True) -> str:
                 "-i",
                 str(gpu_index),
             ],
+            capture_output=True,
             text=True,
-            stderr=subprocess.PIPE,
-        ).strip()
-    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
         raise SystemExit(
             f"Failed to auto-detect CUDA compute capability for GPU {gpu_index} via `nvidia-smi` ({exc}); "
             "pass `--arch sm_XX`, `--machine machine.toml`, or set `KERN_EDGE_CUDA_ARCH=sm_XX`."
         ) from exc
 
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"Failed to auto-detect CUDA compute capability for GPU {gpu_index} via `nvidia-smi` "
+            f"(rc={proc.returncode}: {proc.stderr.strip()}); "
+            "pass `--arch sm_XX`, `--machine machine.toml`, or set `KERN_EDGE_CUDA_ARCH=sm_XX`."
+        )
+
+    out = proc.stdout.strip()
     first = out.splitlines()[0].strip() if out else ""
     if (
         not first
@@ -111,7 +205,7 @@ def detect_cpu_isa(*, check_env: bool = True) -> str:
     cpuinfo_path = Path("/proc/cpuinfo")
     if not cpuinfo_path.is_file():
         return "scalar"
-    text = cpuinfo_path.read_text(encoding="utf-8", errors="ignore")
+    text = cpuinfo_path.read_text(encoding="utf-8", errors="replace")
 
     if arch in {"x86_64", "amd64"}:
         flags: set[str] = set()
@@ -172,8 +266,11 @@ def resolve_targets(
     model_cfg: dict[str, Any] | None = None,
     *,
     need_gpu: bool = True,
+    probe_gpu: bool = True,
+    root: Path | None = None,
 ) -> tuple[str, str]:
     """Resolve `(gpu_arch, cpu_isa)` using precedence: CLI > env > machine.toml > model.toml > probe."""
+    base = root if root is not None else ROOT
     machine_cfg: dict[str, Any] = {}
     if machine_path is not None:
         if not machine_path.is_file():
@@ -182,14 +279,14 @@ def resolve_targets(
             machine_cfg = load_toml(machine_path)
         except Exception as exc:
             raise SystemExit(f"Invalid TOML in machine config `{machine_path}`: {exc}") from exc
-    elif (ROOT / "machine.toml").is_file():
+    elif (base / "machine.toml").is_file():
         try:
-            machine_cfg = load_toml(ROOT / "machine.toml")
+            machine_cfg = load_toml(base / "machine.toml")
         except Exception as exc:
-            raise SystemExit(f"Invalid TOML in `{ROOT / 'machine.toml'}`: {exc}") from exc
+            raise SystemExit(f"Invalid TOML in `{base / 'machine.toml'}`: {exc}") from exc
 
     if model_cfg is None:
-        model_toml = ROOT / "model.toml"
+        model_toml = base / "model.toml"
         model_cfg = load_toml(model_toml) if model_toml.is_file() else {}
     model_targets = model_cfg.get("targets", {})
 
@@ -208,20 +305,24 @@ def resolve_targets(
             f"Unsupported CPU ISA `{cpu_isa}` (expected one of: {', '.join(sorted(SUPPORTED_CPU_ISAS))})."
         )
 
+    gpu_entry = resolve_machine_gpu(machine_cfg, gpu_index=gpu_index)
+    non_probe_arch = (
+        arch_arg.strip()
+        or env_arch
+        or str(gpu_entry.get("sm", "")).strip()
+        or str(model_targets.get("default_gpu_arch", "")).strip()
+    )
+
     gpu_arch = ""
     if need_gpu:
-        gpu_arch = (
-            arch_arg.strip()
-            or env_arch
-            or str(machine_cfg.get("gpu", {}).get("sm", "")).strip()
-            or str(model_targets.get("default_gpu_arch", "")).strip()
-            or detect_cuda_arch(gpu_index, check_env=False)
-        )
+        gpu_arch = non_probe_arch or (detect_cuda_arch(gpu_index, check_env=False) if probe_gpu else "")
+    elif non_probe_arch:
+        gpu_arch = non_probe_arch
 
     return gpu_arch, cpu_isa
 
 
-def find_include_dir(explicit: str = "", *, required: bool = False) -> Path | None:
+def find_include_dir(explicit: str = "", *, required: bool = False, root: Path | None = None) -> Path | None:
     if explicit:
         cand = Path(explicit)
         if (cand / "kern_edge_cpu_abi.h").is_file():
@@ -232,13 +333,22 @@ def find_include_dir(explicit: str = "", *, required: bool = False) -> Path | No
             )
         return None
 
-    candidates: list[Path] = []
     env_inc = os.environ.get("KERN_EDGE_INCLUDE", "").strip()
     if env_inc:
-        candidates.append(Path(env_inc))
-    candidates.append(ROOT / "include")
-    candidates.append(ROOT.parent / "kern-edge" / "include")
+        cand = Path(env_inc)
+        if (cand / "kern_edge_cpu_abi.h").is_file():
+            return cand.resolve()
+        raise SystemExit(
+            f"`KERN_EDGE_INCLUDE` does not contain `kern_edge_cpu_abi.h`: {env_inc}"
+        )
 
+    base = root if root is not None else ROOT
+    candidates = [
+        base / "include",
+        base.parent / "kern-edge" / "include",
+    ]
+    if base.resolve() != ROOT.resolve():
+        candidates.extend([ROOT / "include", ROOT.parent / "kern-edge" / "include"])
     for cand in candidates:
         if (cand / "kern_edge_cpu_abi.h").is_file():
             return cand.resolve()
@@ -252,7 +362,7 @@ def find_include_dir(explicit: str = "", *, required: bool = False) -> Path | No
     return None
 
 
-def find_kern_edge_bin(explicit: str = "", *, required: bool = False) -> Path | None:
+def find_kern_edge_bin(explicit: str = "", *, required: bool = False, root: Path | None = None) -> Path | None:
     if explicit:
         p = Path(explicit)
         if not p.is_file():
@@ -262,16 +372,21 @@ def find_kern_edge_bin(explicit: str = "", *, required: bool = False) -> Path | 
     env_bin = os.environ.get("KERN_EDGE_BIN", "").strip()
     if env_bin:
         p = Path(env_bin)
-        if p.is_file():
-            return p.resolve()
+        if not p.is_file():
+            raise SystemExit(f"`KERN_EDGE_BIN` points to nonexistent file: {env_bin}")
+        return p.resolve()
 
     found = shutil.which("kern-edge")
     if found:
         return Path(found).resolve()
 
-    sibling = ROOT.parent / "kern-edge" / "target" / "release" / "kern-edge"
-    if sibling.is_file():
-        return sibling.resolve()
+    base = root if root is not None else ROOT
+    siblings = [base.parent / "kern-edge" / "target" / "release" / "kern-edge"]
+    if base.resolve() != ROOT.resolve():
+        siblings.append(ROOT.parent / "kern-edge" / "target" / "release" / "kern-edge")
+    for sibling in siblings:
+        if sibling.is_file():
+            return sibling.resolve()
 
     if required:
         raise SystemExit(
@@ -281,27 +396,95 @@ def find_kern_edge_bin(explicit: str = "", *, required: bool = False) -> Path | 
     return None
 
 
-def check_git_submodule(repo: Path, expected_rev: str, name: str) -> str | None:
+def parse_gitmodules(gitmodules_path: Path) -> list[dict[str, str]]:
+    """Parse `.gitmodules`, preserving `[submodule "<name>"]` distinct from `path` and `url`."""
+    if not gitmodules_path.is_file():
+        return []
+    entries: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+    header_re = re.compile(r'^\s*\[submodule\s+"(.+)"\]\s*$')
+    kv_re = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=\s*(.+?)\s*$")
+    for raw_line in gitmodules_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        hm = header_re.match(raw_line)
+        if hm:
+            cur = {"name": hm.group(1)}
+            entries.append(cur)
+            continue
+        if cur is not None:
+            km = kv_re.match(raw_line)
+            if km:
+                key = km.group(1).lower()
+                val = km.group(2).strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+                    val = val[1:-1]
+                cur[key] = val
+    return entries
+
+
+def check_git_submodule(
+    repo: Path,
+    expected_rev: str,
+    name: str,
+    *,
+    gitmodules_path: Path | None = None,
+    root: Path | None = None,
+    timeout: float = 30.0,
+) -> str | None:
     """Verify `repo` is an initialized git checkout at `expected_rev` (not parent repo HEAD)."""
+    base = root if root is not None else ROOT
+    gm_path = gitmodules_path if gitmodules_path is not None else (base / ".gitmodules")
+    if gm_path.is_file():
+        entries = parse_gitmodules(gm_path)
+        try:
+            rel_posix = repo.resolve().relative_to(base.resolve()).as_posix()
+        except ValueError:
+            rel_posix = repo.as_posix()
+        matched = [
+            e
+            for e in entries
+            if e.get("path", "").rstrip("/") == rel_posix.rstrip("/") or e.get("name") == name
+        ]
+        if matched and all(e.get("path", "").rstrip("/") != rel_posix.rstrip("/") for e in matched):
+            found_paths = ", ".join(e.get("path", "<unset>") for e in matched)
+            return (
+                f"upstream submodule `{name}` path mismatch in `.gitmodules`: "
+                f"expected `{rel_posix}`, found `{found_paths}`"
+            )
+
     if not repo.is_dir():
         return f"missing upstream submodule `{name}` at `{repo}`"
-    proc_top = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc_top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return f"timed out reading git toplevel for submodule `{name}` at `{repo}`"
     if proc_top.returncode != 0 or Path(proc_top.stdout.strip()).resolve() != repo.resolve():
         return (
             f"upstream submodule `{name}` at `{repo}` is not an initialized git checkout "
             "(run `git submodule update --init --recursive`)"
         )
-    proc_head = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return f"timed out reading git HEAD for submodule `{name}` at `{repo}`"
     if proc_head.returncode != 0:
         return f"failed to read git HEAD for submodule `{name}`: {proc_head.stderr.strip()}"
     actual = proc_head.stdout.strip()

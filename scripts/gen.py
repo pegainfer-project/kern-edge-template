@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Self-contained `edge-1` manifest generator for kern-edge model packages.
+"""Self-contained `edge-1` manifest and workload generator for kern-edge model packages.
 
 Emits a valid `schema_version: "edge-1"` manifest into:
   `artifacts/manifests/<gpu_arch>-<cpu_isa>/<profile>.json`
-and optionally writes gitignored `kern-edge.toml` (`--write-config`) and validates
-the output via `kern-edge verify --json` (unless `--no-verify`).
+and optionally:
+  - generates strictly `10.0`-normalized, monotonically ordered `workloads/{serve,guard}.toml`
+    (and `workloads/serve_spec.toml` when speculative decoding uses a dedicated workload) via
+    `--write-workloads` (pure CPU, no GPU required),
+  - writes/merges gitignored `kern-edge.toml` (`--write-config`, `--set-default`), and
+  - validates the manifest via `kern-edge verify --json` (unless `--no-verify`).
 """
 
 from __future__ import annotations
@@ -23,8 +27,10 @@ if _SCRIPTS_DIR not in sys.path:
 
 from _common import (  # noqa: E402
     ROOT,
+    atomic_write_text,
     find_kern_edge_bin,
     load_toml,
+    resolve_profile_config,
     resolve_targets,
     tomllib,
 )
@@ -55,11 +61,34 @@ class ManifestBuilder:
             "top_k": top_k,
         }
 
-    def set_chat(self, tool_parser: str = "none", reasoning_parser: str = "none") -> None:
-        self.doc["chat"] = {
+    def set_chat(
+        self,
+        tool_parser: str = "none",
+        reasoning_parser: str = "none",
+        *,
+        tool_call_end_token: str | None = None,
+        reasoning_open: str | None = None,
+        reasoning_close: str | None = None,
+        tool_open: str | None = None,
+        tool_close: str | None = None,
+        media_placeholder_token: str | None = None,
+    ) -> None:
+        chat: dict[str, Any] = {
             "tool_parser": tool_parser,
             "reasoning_parser": reasoning_parser,
         }
+        optional_fields = {
+            "tool_call_end_token": tool_call_end_token,
+            "reasoning_open": reasoning_open,
+            "reasoning_close": reasoning_close,
+            "tool_open": tool_open,
+            "tool_close": tool_close,
+            "media_placeholder_token": media_placeholder_token,
+        }
+        for key, val in optional_fields.items():
+            if val is not None:
+                chat[key] = val
+        self.doc["chat"] = chat
 
     def add_constant(self, name: str, value: int | float) -> None:
         self.doc["constants"][name] = value
@@ -93,6 +122,485 @@ class ManifestBuilder:
 
     def build(self) -> dict[str, Any]:
         return self.doc
+
+
+# ---------------------------------------------------------------------------
+# Deterministic `10.0`-normalized, monotonically ordered workload generation
+# ---------------------------------------------------------------------------
+
+_PHASE_SORT_ORDER = {"prefill": 0, "decode": 1, "spec_decode": 2}
+
+
+def _fmt_ctx_tag(n: int) -> str:
+    if n >= 1048576 and n % 1048576 == 0:
+        return f"{n // 1048576}m"
+    if n >= 1024 and n % 1024 == 0:
+        return f"{n // 1024}k"
+    return str(n)
+
+
+def _merge_and_sort_scenarios(raw_scenarios: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate identical `(phase, rows, seqs, context)` scenarios and sort monotonically by `context * seqs`."""
+    merged: dict[tuple[str, int, int, int], dict[str, Any]] = {}
+    for sc in raw_scenarios:
+        key = (str(sc["phase"]), int(sc["rows"]), int(sc["seqs"]), int(sc["context"]))
+        if key in merged:
+            merged[key]["weight"] = round(float(merged[key]["weight"]) + float(sc["weight"]), 6)
+            if sc.get("synthetic_verify"):
+                merged[key]["synthetic_verify"] = True
+        else:
+            merged[key] = dict(sc)
+
+    ordered = sorted(
+        merged.values(),
+        key=lambda s: (
+            int(s["context"]) * int(s["seqs"]),
+            _PHASE_SORT_ORDER.get(str(s["phase"]), 9),
+            int(s["seqs"]),
+            int(s["context"]),
+            int(s["rows"]),
+        ),
+    )
+
+    # Guarantee unique scenario names after merging.
+    used_names: set[str] = set()
+    for sc in ordered:
+        base_name = str(sc["name"])
+        cand = base_name
+        suffix = 2
+        while cand in used_names:
+            cand = f"{base_name}_{suffix}"
+            suffix += 1
+        sc["name"] = cand
+        used_names.add(cand)
+    return ordered
+
+
+def build_serve_scenarios(
+    *,
+    serve_max_context: int,
+    max_seqs: int = 1,
+    spec_tokens: int = 0,
+    kv_initial_tokens: int | None = None,
+) -> list[dict[str, Any]]:
+    """Build strictly `10.0`-normalized, monotonically ordered `serve.toml` scenarios.
+
+    Structure (`1.0` = `10%` of the scale-invariant geometric-mean score):
+      - Prefill (`2.5`): `1.5` cold multi-chunk (`rows = min(4096, C)`)
+        + `1.0` deep cached-prefix tail prefill (`rows = min(4096, C)`, `context > rows`
+        crossing `kv_initial_tokens`, aligned with `B = 2` total KV when `max_seqs >= 2`).
+      - `BS = 1` everyday decode (`4.0`, or `5.5` when `max_seqs == 1`):
+        mandatory raw `M = 1` `decode` floor (`1.0`) + everyday `decode`/`spec_decode`
+        across short and medium anchors.
+      - `BS = 1` long tail (`1.5`, or `2.0` when `max_seqs == 1`):
+        long anchor (`1.0` / `1.5`) + `serve_max_context` ceiling strictly capped at `0.5` (`5%`).
+      - `B > 1` concurrency (`2.0` when `max_seqs >= 2`, folded into `BS = 1` when `max_seqs == 1`):
+        `1.0` `B = 2` + `1.0` `B = min(4, max_seqs)` (or `2.0` `B = 2` when `max_seqs == 2`).
+    """
+    c = max(256, int(serve_max_context))
+    p = min(4096, c)
+    b_max = max(1, int(max_seqs))
+    b_hi = min(4, b_max)
+    k_spec = max(0, int(spec_tokens))
+    k_init = int(kv_initial_tokens) if (kv_initial_tokens is not None and int(kv_initial_tokens) > 0) else min(32768, c)
+
+    use_spec = k_spec > 0
+    primary_phase = "spec_decode" if use_spec else "decode"
+    primary_rows = k_spec if use_spec else 1
+    primary_prefix = "spec" if use_spec else "decode"
+
+    def _primary_sc(name: str, ctx: int, weight: float, iters: int) -> dict[str, Any]:
+        sc: dict[str, Any] = {
+            "name": name,
+            "phase": primary_phase,
+            "rows": primary_rows,
+            "seqs": 1,
+            "context": ctx,
+            "weight": weight,
+            "warmup": 3,
+            "iters": iters,
+        }
+        if use_spec:
+            sc["synthetic_verify"] = True
+        return sc
+
+    # Anchor selection avoiding collision with `serve_max_context` ceiling `c` whenever `c > p`.
+    ctx_short = p
+    if c >= 65536:
+        ctx_everyday = 32768
+    elif c >= 32768:
+        ctx_everyday = 16384
+    elif c >= 16384:
+        ctx_everyday = 8192
+    else:
+        ctx_everyday = p
+
+    if c >= 262144:
+        ctx_long = 131072
+    elif c >= 131072:
+        ctx_long = 65536
+    else:
+        ctx_long = ctx_everyday
+
+    # Deep cached-prefix tail prefill crossing `k_init` (aligned with `B=2` total KV).
+    if c > p:
+        if c >= 65536:
+            ctx_tail = min(c, max(65536, min(c, k_init * 2)))
+            # Keep tail context aligned as an even multiple >= 2 * ctx_everyday when feasible.
+            if ctx_tail < 2 * ctx_everyday <= c:
+                ctx_tail = 2 * ctx_everyday
+        else:
+            ctx_tail = c
+    else:
+        ctx_tail = 0
+
+    raw: list[dict[str, Any]] = []
+
+    # 1. Prefill (2.5)
+    if ctx_tail > p:
+        raw.append(
+            {
+                "name": f"prefill_{_fmt_ctx_tag(p)}",
+                "phase": "prefill",
+                "rows": p,
+                "seqs": 1,
+                "context": p,
+                "weight": 1.5,
+                "warmup": 1,
+                "iters": 2,
+            }
+        )
+        raw.append(
+            {
+                "name": f"prefill_tail_{_fmt_ctx_tag(ctx_tail)}",
+                "phase": "prefill",
+                "rows": p,
+                "seqs": 1,
+                "context": ctx_tail,
+                "weight": 1.0,
+                "warmup": 1,
+                "iters": 2,
+            }
+        )
+    else:
+        raw.append(
+            {
+                "name": f"prefill_{_fmt_ctx_tag(p)}",
+                "phase": "prefill",
+                "rows": p,
+                "seqs": 1,
+                "context": p,
+                "weight": 2.5,
+                "warmup": 1,
+                "iters": 2,
+            }
+        )
+
+    # 2. Everyday BS=1 + 3. Long BS=1 tail + 4. B>1 concurrency
+    if b_max >= 2:
+        # Everyday BS=1 (4.0): 1.0 mandatory raw M=1 floor + 1.0 short + 2.0 everyday
+        raw.append(
+            {
+                "name": f"decode_b1_ctx{_fmt_ctx_tag(ctx_everyday)}",
+                "phase": "decode",
+                "rows": 1,
+                "seqs": 1,
+                "context": ctx_everyday,
+                "weight": 1.0,
+                "warmup": 3,
+                "iters": 15,
+            }
+        )
+        raw.append(_primary_sc(f"{primary_prefix}_ctx{_fmt_ctx_tag(ctx_short)}", ctx_short, 1.0, 15))
+        raw.append(_primary_sc(f"{primary_prefix}_ctx{_fmt_ctx_tag(ctx_everyday)}", ctx_everyday, 2.0, 15))
+
+        # Long BS=1 tail (1.5): 1.0 long anchor + 0.5 max_context ceiling
+        if c > p:
+            raw.append(_primary_sc(f"{primary_prefix}_ctx{_fmt_ctx_tag(ctx_long)}", ctx_long, 1.0, 15))
+            raw.append(_primary_sc(f"{primary_prefix}_ctx{_fmt_ctx_tag(c)}", c, 0.5, 10))
+        else:
+            raw.append(_primary_sc(f"{primary_prefix}_ctx{_fmt_ctx_tag(c)}", c, 1.5, 10))
+
+        # B>1 concurrency (2.0): align B=2 total KV with `ctx_tail` so surviving experts stay warm.
+        ctx_b2 = max(256, min(c, (ctx_tail // 2) if ctx_tail > p else ctx_everyday))
+        if b_hi == 2:
+            raw.append(
+                {
+                    "name": f"decode_b2_ctx{_fmt_ctx_tag(ctx_b2)}",
+                    "phase": "decode",
+                    "rows": 1,
+                    "seqs": 2,
+                    "context": ctx_b2,
+                    "weight": 2.0,
+                    "warmup": 3,
+                    "iters": 15,
+                }
+            )
+        else:
+            ctx_bhi = max(256, min(c, ctx_b2))
+            raw.append(
+                {
+                    "name": f"decode_b2_ctx{_fmt_ctx_tag(ctx_b2)}",
+                    "phase": "decode",
+                    "rows": 1,
+                    "seqs": 2,
+                    "context": ctx_b2,
+                    "weight": 1.0,
+                    "warmup": 3,
+                    "iters": 15,
+                }
+            )
+            raw.append(
+                {
+                    "name": f"decode_b{b_hi}_ctx{_fmt_ctx_tag(ctx_bhi)}",
+                    "phase": "decode",
+                    "rows": 1,
+                    "seqs": b_hi,
+                    "context": ctx_bhi,
+                    "weight": 1.0,
+                    "warmup": 3,
+                    "iters": 15,
+                }
+            )
+    else:
+        # max_seqs == 1 (100% BS=1; B>1 2.0 share folded into BS=1 everyday + long)
+        raw.append(
+            {
+                "name": f"decode_b1_ctx{_fmt_ctx_tag(ctx_everyday)}",
+                "phase": "decode",
+                "rows": 1,
+                "seqs": 1,
+                "context": ctx_everyday,
+                "weight": 1.0,
+                "warmup": 3,
+                "iters": 15,
+            }
+        )
+        raw.append(_primary_sc(f"{primary_prefix}_ctx{_fmt_ctx_tag(ctx_short)}", ctx_short, 1.5, 15))
+        raw.append(_primary_sc(f"{primary_prefix}_ctx{_fmt_ctx_tag(ctx_everyday)}", ctx_everyday, 3.0, 15))
+        if c > p:
+            raw.append(_primary_sc(f"{primary_prefix}_ctx{_fmt_ctx_tag(ctx_long)}", ctx_long, 1.5, 15))
+            raw.append(_primary_sc(f"{primary_prefix}_ctx{_fmt_ctx_tag(c)}", c, 0.5, 10))
+        else:
+            raw.append(_primary_sc(f"{primary_prefix}_ctx{_fmt_ctx_tag(c)}", c, 2.0, 10))
+
+    scenarios = _merge_and_sort_scenarios(raw)
+    total_w = round(sum(float(s["weight"]) for s in scenarios), 6)
+    assert abs(total_w - 10.0) < 1e-6, f"serve workload weight sum {total_w} != 10.0"
+    return scenarios
+
+
+def build_guard_scenarios(
+    *,
+    serve_max_context: int,
+    max_tokens: int = 1024,
+    max_seqs: int = 1,
+    kv_initial_tokens: int | None = None,
+    kv_page_tokens: int = 16,
+) -> list[dict[str, Any]]:
+    """Build strictly non-speculative, monotonically ordered `guard.toml` scenarios."""
+    c = max(256, int(serve_max_context))
+    p = min(4096, c)
+    small = max(8, min(256, int(max_tokens), c))
+    b_max = max(1, int(max_seqs))
+    b_hi = min(4, b_max)
+    k_init = int(kv_initial_tokens) if (kv_initial_tokens is not None and int(kv_initial_tokens) > 0) else min(32768, c)
+    page = max(1, int(kv_page_tokens))
+
+    raw: list[dict[str, Any]] = [
+        {
+            "name": f"guard_prefill_{small}",
+            "phase": "prefill",
+            "rows": small,
+            "seqs": 1,
+            "context": small,
+            "weight": 1.0,
+            "warmup": 1,
+            "iters": 4,
+        },
+        {
+            "name": "guard_decode_short",
+            "phase": "decode",
+            "rows": 1,
+            "seqs": 1,
+            "context": min(1024, c),
+            "weight": 2.0,
+            "warmup": 2,
+            "iters": 10,
+        },
+    ]
+
+    if p > small:
+        raw.append(
+            {
+                "name": "guard_prefill_chunk",
+                "phase": "prefill",
+                "rows": p,
+                "seqs": 1,
+                "context": p,
+                "weight": 1.0,
+                "warmup": 1,
+                "iters": 2,
+            }
+        )
+
+    if b_max >= 2:
+        # Orthogonal 100%-resident B>1 guard (`b_hi * ctx_b_guard <= k_init`).
+        raw_ctx_b = min(4096, c, max(page, k_init // b_hi))
+        ctx_b_guard = max(page, (raw_ctx_b // page) * page)
+        raw.append(
+            {
+                "name": f"guard_decode_b{b_hi}_short",
+                "phase": "decode",
+                "rows": 1,
+                "seqs": b_hi,
+                "context": ctx_b_guard,
+                "weight": 2.0,
+                "warmup": 2,
+                "iters": 10,
+            }
+        )
+
+    long_ctx = min(131072, c)
+    if long_ctx > min(1024, c):
+        raw.append(
+            {
+                "name": f"guard_decode_ctx{_fmt_ctx_tag(long_ctx)}",
+                "phase": "decode",
+                "rows": 1,
+                "seqs": 1,
+                "context": long_ctx,
+                "weight": 2.0,
+                "warmup": 2,
+                "iters": 10,
+            }
+        )
+    if c > long_ctx:
+        raw.append(
+            {
+                "name": "guard_decode_max_ctx",
+                "phase": "decode",
+                "rows": 1,
+                "seqs": 1,
+                "context": c,
+                "weight": 2.0,
+                "warmup": 2,
+                "iters": 8,
+            }
+        )
+
+    return _merge_and_sort_scenarios(raw)
+
+
+def render_workload_toml(scenarios: list[dict[str, Any]], header_lines: list[str]) -> str:
+    lines = list(header_lines)
+    for sc in scenarios:
+        lines.append("")
+        lines.append("[[scenarios]]")
+        lines.append(f'name = {json.dumps(str(sc["name"]))}')
+        lines.append(f'phase = {json.dumps(str(sc["phase"]))}')
+        lines.append(f'rows = {int(sc["rows"])}')
+        lines.append(f'seqs = {int(sc["seqs"])}')
+        lines.append(f'context = {int(sc["context"])}')
+        lines.append(f'weight = {float(sc["weight"]):g}')
+        lines.append(f'warmup = {int(sc["warmup"])}')
+        lines.append(f'iters = {int(sc["iters"])}')
+        if sc.get("synthetic_verify"):
+            lines.append("synthetic_verify = true")
+    rendered = "\n".join(lines) + "\n"
+    tomllib.loads(rendered)
+    return rendered
+
+
+def generate_workloads_for_model(
+    model_cfg: dict[str, Any],
+    profile_name: str = "default",
+) -> dict[str, str]:
+    """Generate `serve.toml`, optional `serve_spec.toml`, and `guard.toml` texts from `model.toml`."""
+    pcfg = resolve_profile_config(model_cfg, profile_name)
+    serve_max_ctx = int(pcfg.get("serve_max_context", pcfg.get("max_context", 8192)))
+    max_tokens = int(pcfg.get("max_tokens", 1024))
+    max_seqs = int(pcfg.get("max_seqs", 1))
+    kv_page_tokens = int(pcfg.get("kv_page_tokens", 16))
+    kv_init_raw = pcfg.get("kv_initial_tokens")
+    kv_initial_tokens = int(kv_init_raw) if isinstance(kv_init_raw, int) and kv_init_raw > 0 else None
+    spec_tokens = int(pcfg.get("spec_tokens", 0))
+
+    outputs: dict[str, str] = {}
+    serve_rel = str(pcfg.get("workload", "workloads/serve.toml"))
+    guard_rel = str(pcfg.get("guard", "workloads/guard.toml"))
+
+    if serve_rel == guard_rel:
+        serve_rel = "workloads/serve.toml"
+
+    serve_scenarios = build_serve_scenarios(
+        serve_max_context=serve_max_ctx,
+        max_seqs=max_seqs,
+        spec_tokens=spec_tokens if serve_rel != "workloads/serve.toml" or spec_tokens > 0 else 0,
+        kv_initial_tokens=kv_initial_tokens,
+    )
+    serve_header = [
+        "# Generated deterministically by `scripts/gen.py --write-workloads`.",
+        f"# Profile: `{profile_name}` (`serve_max_context={serve_max_ctx}`, `max_seqs={max_seqs}`, `spec_tokens={spec_tokens}`).",
+        "# Strictly 10.0-normalized weights (`80% BS=1 / 20% B>1` when `max_seqs >= 2`),",
+        "# ordered by monotonically non-decreasing total KV (`context * seqs`) for stable elastic VMM benching.",
+    ]
+    outputs[serve_rel] = render_workload_toml(serve_scenarios, serve_header)
+
+    # If the model defines a speculative profile pointing to a distinct workload (e.g. `workloads/serve_spec.toml`),
+    # or if `serve_rel` is `serve_spec.toml` and we also want non-speculative `workloads/serve.toml`, emit both.
+    if serve_rel != "workloads/serve.toml":
+        non_spec = build_serve_scenarios(
+            serve_max_context=serve_max_ctx,
+            max_seqs=max_seqs,
+            spec_tokens=0,
+            kv_initial_tokens=kv_initial_tokens,
+        )
+        outputs["workloads/serve.toml"] = render_workload_toml(
+            non_spec,
+            [
+                "# Generated deterministically by `scripts/gen.py --write-workloads`.",
+                f"# Non-speculative primary serving workload (`serve_max_context={serve_max_ctx}`, `max_seqs={max_seqs}`).",
+                "# Strictly 10.0-normalized weights, monotonically non-decreasing total KV (`context * seqs`).",
+            ],
+        )
+    else:
+        profiles = model_cfg.get("profiles", {})
+        if isinstance(profiles, dict):
+            for pname in sorted(profiles):
+                other_cfg = resolve_profile_config(model_cfg, pname)
+                other_spec = int(other_cfg.get("spec_tokens", 0))
+                other_wl = str(other_cfg.get("workload", ""))
+                if other_spec > 0 and other_wl and other_wl not in outputs and other_wl != guard_rel:
+                    spec_sc = build_serve_scenarios(
+                        serve_max_context=int(other_cfg.get("serve_max_context", serve_max_ctx)),
+                        max_seqs=int(other_cfg.get("max_seqs", max_seqs)),
+                        spec_tokens=other_spec,
+                        kv_initial_tokens=kv_initial_tokens,
+                    )
+                    outputs[other_wl] = render_workload_toml(
+                        spec_sc,
+                        [
+                            "# Generated deterministically by `scripts/gen.py --write-workloads`.",
+                            f"# Speculative profile `{pname}` (`spec_tokens={other_spec}`, Mode A `--synthetic-verify` + raw M=1 floor).",
+                            "# Strictly 10.0-normalized weights, monotonically non-decreasing total KV (`context * seqs`).",
+                        ],
+                    )
+
+    guard_scenarios = build_guard_scenarios(
+        serve_max_context=serve_max_ctx,
+        max_tokens=max_tokens,
+        max_seqs=max_seqs,
+        kv_initial_tokens=kv_initial_tokens,
+        kv_page_tokens=kv_page_tokens,
+    )
+    guard_header = [
+        "# Generated deterministically by `scripts/gen.py --write-workloads`.",
+        f"# Strictly non-speculative guard workload (`serve_max_context={serve_max_ctx}`, `max_seqs={max_seqs}`).",
+        "# Ordered by monotonically non-decreasing total KV (`context * seqs`) for stable elastic VMM benching.",
+    ]
+    outputs[guard_rel] = render_workload_toml(guard_scenarios, guard_header)
+    return outputs
 
 
 def build_layer_calls(num_layers: int) -> list[dict[str, Any]]:
@@ -193,6 +701,38 @@ def build_layer_calls(num_layers: int) -> list[dict[str, Any]]:
     return calls
 
 
+def validate_build_index(
+    build_index: dict[str, Any],
+    *,
+    gpu_arch: str,
+    cpu_isa: str,
+    target_triple: str,
+    profile_name: str,
+    index_path: Path,
+) -> None:
+    """Fail closed if `build_index.json` `(gpu_arch, cpu_isa, target_triple[, profile])` mismatches."""
+    idx_triple = str(build_index.get("target_triple", "")).strip()
+    idx_arch = str(build_index.get("gpu_arch", "")).strip()
+    idx_isa = str(build_index.get("cpu_isa", "")).strip()
+    idx_prof = str(build_index.get("profile", "")).strip()
+
+    mismatches: list[str] = []
+    if idx_triple != target_triple:
+        mismatches.append(f"target_triple={idx_triple!r} (expected {target_triple!r})")
+    if idx_arch != gpu_arch:
+        mismatches.append(f"gpu_arch={idx_arch!r} (expected {gpu_arch!r})")
+    if idx_isa != cpu_isa:
+        mismatches.append(f"cpu_isa={idx_isa!r} (expected {cpu_isa!r})")
+    if idx_prof and idx_prof != profile_name:
+        mismatches.append(f"profile={idx_prof!r} (expected {profile_name!r})")
+
+    if mismatches:
+        raise SystemExit(
+            f"Build index `{index_path}` target mismatch: {', '.join(mismatches)}; "
+            f"rebuild with `python3 scripts/build.py --arch {gpu_arch} --cpu-isa {cpu_isa}`."
+        )
+
+
 def generate_starter_manifest(
     model_cfg: dict[str, Any],
     profile_name: str,
@@ -225,7 +765,7 @@ def generate_starter_manifest(
         raise SystemExit(
             f"Profile `{profile_name}` has max_tokens={max_tokens} < max_seqs={max_seqs}."
         )
-    max_context = int(profile_cfg.get("max_context", 8192))
+    max_context = int(profile_cfg.get("serve_max_context", profile_cfg.get("max_context", 8192)))
 
     token_buckets = sorted({b for b in (1, 2, 4, 8, 16, 32, 64, max_tokens) if 1 <= b <= max_tokens})
     ctx_buckets = sorted({b for b in (1024, 2048, 4096, 8192, max_context) if 1 <= b <= max_context})
@@ -761,16 +1301,23 @@ def write_kern_edge_toml(
     kew_cache: Path | None = None,
     nvme_dir: Path | None = None,
     cfg_path: Path | None = None,
+    *,
+    gpu: int | None = None,
+    set_default: bool = False,
 ) -> Path:
     target_cfg_path = cfg_path if cfg_path is not None else (ROOT / "kern-edge.toml")
     base_dir = target_cfg_path.parent
     doc: dict[str, Any] = load_toml(target_cfg_path) if target_cfg_path.is_file() else {}
 
-    doc.setdefault("gpu", 0)
-    if profile_name != "default":
+    if gpu is not None:
+        doc["gpu"] = int(gpu)
+    else:
+        doc.setdefault("gpu", 0)
+
+    existing_targets = doc.get("targets") if isinstance(doc.get("targets"), dict) else {}
+    has_effective_default = bool(doc.get("default_target")) or ("default" in existing_targets)
+    if set_default or not has_effective_default:
         doc["default_target"] = profile_name
-    elif "default_target" in doc:
-        doc.pop("default_target", None)
 
     if machine_path is not None and machine_path.is_file():
         doc["machine"] = rel_or_abs(machine_path, base=base_dir)
@@ -787,10 +1334,23 @@ def write_kern_edge_toml(
 
     existing_target = targets.get(profile_name)
     tcfg: dict[str, Any] = dict(existing_target) if isinstance(existing_target, dict) else {}
-    tcfg["manifest"] = rel_or_abs(manifest_out, base=base_dir)
-    tcfg.setdefault("reference", rel_or_abs(manifest_out, base=base_dir))
+    new_manifest_rel = rel_or_abs(manifest_out, base=base_dir)
+    tcfg["manifest"] = new_manifest_rel
+
+    # Refresh `reference` if unset or pointing to a different target triple / stale path.
+    old_ref = tcfg.get("reference")
+    keep_ref = False
+    if isinstance(old_ref, str) and old_ref.strip():
+        old_ref_path = Path(old_ref) if Path(old_ref).is_absolute() else (base_dir / old_ref)
+        if old_ref_path.resolve().parent == manifest_out.resolve().parent and old_ref_path.is_file():
+            keep_ref = True
+    if not keep_ref:
+        tcfg["reference"] = new_manifest_rel
+
     tcfg.pop("kernels_dir", None)
     tcfg["kernels"] = rel_or_abs(kernels_dir, base=base_dir)
+    if gpu is not None:
+        tcfg["gpu"] = int(gpu)
     if checkpoint is not None:
         tcfg.pop("weights_dir", None)
         tcfg.pop("tokenizer_dir", None)
@@ -806,15 +1366,16 @@ def write_kern_edge_toml(
         tcfg["workload"] = rel_or_abs(ROOT / workload, base=base_dir)
 
     targets[profile_name] = tcfg
-    target_cfg_path.write_text(_render_kern_edge_toml(doc), encoding="utf-8")
+    atomic_write_text(target_cfg_path, _render_kern_edge_toml(doc))
     return target_cfg_path
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Generate and verify an edge-1 manifest.")
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description="Generate and verify an edge-1 manifest (and workloads).")
     ap.add_argument("--profile", default="default", help="Profile name in model.toml (default: default)")
     ap.add_argument("--machine", type=Path, default=None, help="Optional machine.toml path")
-    ap.add_argument("--arch", default="", help="Target CUDA SM architecture (e.g. sm_89)")
+    ap.add_argument("--gpu", type=int, default=None, help="CUDA device index (default: 0)")
+    ap.add_argument("--arch", default="", help="Target CUDA SM architecture (e.g. sm_89, sm_121)")
     ap.add_argument("--cpu-isa", default="", help="Target host CPU ISA tier (e.g. avx512_vnni)")
     ap.add_argument("--checkpoint", type=Path, default=None, help="Optional model checkpoint directory")
     ap.add_argument("--draft-weights", type=Path, default=None, help="Optional draft model weights directory")
@@ -822,26 +1383,43 @@ def main() -> None:
     ap.add_argument("--nvme-dir", type=Path, default=None, help="Optional NVMe spill scratch directory")
     ap.add_argument("--num-layers", type=int, default=None, help="Override layer count from profile")
     ap.add_argument("--build-index", type=Path, default=None, help="Optional explicit build_index.json path")
+    ap.add_argument(
+        "--write-workloads",
+        action="store_true",
+        help="Deterministically generate 10.0-normalized monotonic workloads/{serve,guard}.toml from model.toml",
+    )
     ap.add_argument("--write-config", action="store_true", help="Write/merge local gitignored kern-edge.toml")
+    ap.add_argument(
+        "--set-default",
+        action="store_true",
+        help="When combined with --write-config, update `default_target` in kern-edge.toml to --profile",
+    )
     ap.add_argument("--out", type=Path, default=None, help="Output manifest JSON path")
     ap.add_argument("--no-verify", action="store_true", help="Skip running `kern-edge verify --json`")
     ap.add_argument("--kern-edge-bin", default="", help="Optional path to `kern-edge` binary")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.num_layers is not None and args.num_layers <= 0:
         raise SystemExit(f"`--num-layers` must be a positive integer, got {args.num_layers}.")
 
     model_cfg = load_toml(ROOT / "model.toml")
-    profiles = model_cfg.get("profiles", {})
-    if args.profile not in profiles:
-        avail = ", ".join(sorted(profiles))
-        raise SystemExit(f"Unknown profile `{args.profile}` in model.toml (available: {avail}).")
-    profile_cfg = profiles[args.profile]
+    profile_cfg = resolve_profile_config(model_cfg, args.profile)
 
+    if args.write_workloads:
+        wl_docs = generate_workloads_for_model(model_cfg, args.profile)
+        for rel_path, content in sorted(wl_docs.items()):
+            dest = ROOT / rel_path
+            atomic_write_text(dest, content)
+            print(f"Wrote workload: {rel_or_abs(dest)}")
+        if args.out is None and not args.write_config and args.build_index is None:
+            return
+
+    gpu_index = 0 if args.gpu is None else int(args.gpu)
     gpu_arch, cpu_isa = resolve_targets(
         machine_path=args.machine,
         arch_arg=args.arch,
         cpu_isa_arg=args.cpu_isa,
+        gpu_index=gpu_index,
         model_cfg=model_cfg,
     )
     target_triple = f"{gpu_arch}-{cpu_isa}"
@@ -851,7 +1429,19 @@ def main() -> None:
         raise SystemExit(
             f"Missing build index `{index_path}`; run `python3 scripts/build.py --arch {gpu_arch} --cpu-isa {cpu_isa}` first."
         )
-    build_index = json.loads(index_path.read_text(encoding="utf-8"))
+    try:
+        build_index = json.loads(index_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid JSON in build index `{index_path}`: {exc}") from exc
+
+    validate_build_index(
+        build_index,
+        gpu_arch=gpu_arch,
+        cpu_isa=cpu_isa,
+        target_triple=target_triple,
+        profile_name=args.profile,
+        index_path=index_path,
+    )
     kernels_dir = ROOT / build_index["artifacts_dir"]
 
     manifest = generate_starter_manifest(
@@ -863,8 +1453,7 @@ def main() -> None:
     )
 
     out_path = args.out or (ROOT / "artifacts" / "manifests" / target_triple / f"{args.profile}.json")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(out_path, json.dumps(manifest, indent=2) + "\n")
     print(f"Wrote manifest: {rel_or_abs(out_path)}")
 
     if args.write_config:
@@ -878,6 +1467,8 @@ def main() -> None:
             draft_weights=args.draft_weights,
             kew_cache=args.kew_cache,
             nvme_dir=args.nvme_dir,
+            gpu=args.gpu,
+            set_default=args.set_default,
         )
         print(f"Wrote config:   {rel_or_abs(cfg_path)}")
 
@@ -910,7 +1501,18 @@ def main() -> None:
         if args.kew_cache is not None:
             cmd.extend(["--kew-cache", str(args.kew_cache.resolve())])
         with tempfile.TemporaryDirectory(prefix="kern-edge-verify-") as tmpdir:
-            proc = subprocess.run(cmd, cwd=tmpdir, capture_output=True, text=True)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=tmpdir,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120.0,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise SystemExit("`kern-edge verify` timed out after 120s") from exc
         if proc.returncode != 0:
             raise SystemExit(f"`kern-edge verify` failed:\n{proc.stdout}\n{proc.stderr}")
         print(f"Verified:       {proc.stdout.strip()}")
