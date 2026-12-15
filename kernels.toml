@@ -49,7 +49,7 @@ sve2 = ["-march=armv9-a+sve2"]
 
 [cpu_flags.forbidden_isa]
 # Guard against emitting instructions unsupported by the selected host ISA tier.
-scalar = ["\\bymm\\d+\\b", "\\bzmm\\d+\\b"]
+scalar = ["\\bymm\\d+\\b", "\\bzmm\\d+\\b", "\\bbfdot\\b", "\\bbfmmla\\b", "\\bsmmla\\b", "\\bummla\\b", "\\bptrue\\b", "\\bwhilelt\\b", "\\bwhilelo\\b"]
 avx2 = ["\\bzmm\\d+\\b", "\\bvpdpbusd\\b", "\\bvdpbf16ps\\b", "\\btdpbf16ps\\b"]
 avx_vnni = ["\\bzmm\\d+\\b", "\\bvdpbf16ps\\b", "\\btdpbf16ps\\b"]
 avx512 = ["\\bvpdpbusd\\b", "\\bvpdpwssd\\b", "\\bvdpbf16ps\\b", "\\btdpbf16ps\\b"]

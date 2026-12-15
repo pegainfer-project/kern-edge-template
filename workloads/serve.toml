@@ -1,19 +1,24 @@
 # Primary `kern-edge bench` workload profile (weighted throughput/latency optimization objective).
-# Schema strictly matches `crates/kern-edge-cli/src/cmd_bench.rs` (`[[scenarios]]`).
+# Schema strictly matches `crates/kern-edge-cli/src/cmd_bench.rs` (`[[scenarios]]`, where `rows` is per-sequence).
 #
 # Starter shapes below stay small so the 2-layer zero-weight template skeleton runs out of the box.
-# When specializing for a real edge model (single-user / small-batch + full-range long context),
-# derive scenarios parametrically from `model.toml` (`max_tokens`, `max_context`, `max_seqs`, `spec_tokens`):
-#   - Prefill (~25% weight): short turn (e.g. 1K) + chunked/RAG prompt (e.g. min(4096, max_tokens)).
-#   - Everyday decode / `spec_decode` (~40% weight): `seqs = 1` short & medium contexts (e.g. 4K, 32K);
-#     use `phase = "spec_decode", rows = spec_tokens` when the target profile enables speculative decoding.
-#   - Long to max-context tail (~35% weight): span up to native `max_context` (e.g. 128K + `max_context`)
-#     so KV-cache quantization, sparse indexers, and VRAM/DRAM tiering earn direct score credit.
-#   - Optional multi-subagent concurrency: when `max_seqs >= 2`, add a `seqs = min(4, max_seqs)`
-#     medium-context scenario (~10-15% weight, e.g. 16K-32K) so full-VRAM / dense / UMA models
-#     earn direct score credit for batched subagent decode (offloaded MoE models typically keep
-#     `max_seqs = 1..2` and rely on `kern-edge-pool` admission clamping, Radix prefix sharing,
-#     and time-slicing to serve 4-5 concurrent subagents without expert-union avalanche).
+# When specializing for a real edge model, generate `workloads/{serve,guard}.toml` deterministically
+# via `python3 scripts/gen.py --write-workloads`, which enforces:
+#   - Strictly `10.0`-normalized weights (`1.0` = `10%` of the geometric-mean score):
+#     `80% BS=1 / 20% B>1` when `max_seqs >= 2` (`100% BS=1` when `max_seqs == 1`):
+#       * Prefill (`2.5`): `1.5` cold multi-chunk (`rows = min(4096, serve_max_context)`)
+#         + `1.0` deep cached-prefix tail prefill (`context > rows`, crossing `kv_initial_tokens`).
+#       * Everyday `BS=1` decode (`4.0`): mandatory raw `M=1` `decode` floor (`1.0`)
+#         + `3.0` everyday `decode` / `spec_decode` across short and medium contexts.
+#       * Long-context `BS=1` tail (`1.5`): long anchor (`1.0`) + `serve_max_context` capped at `0.5` (`5%`).
+#       * `B>1` concurrency (`2.0` when `max_seqs >= 2`): `B=2` (`1.0`) + `B=min(4, max_seqs)` (`1.0`).
+#   - Strictly monotonically non-decreasing total KV (`context * seqs`) across scenarios so automatic
+#     elastic `KV <-> ExpertCache` VMM resizing never triggers mid-pass shrink/regrow variance.
+#   - Dual-mode `spec_decode`:
+#       * Mode A (full-ladder ABBA): set `synthetic_verify = true` + run `kern-edge bench --synthetic-verify`
+#         paired with a raw `M=1` `decode` floor here and Layer-2 `tests/e2e/run_eval.py` real-acceptance gating.
+#       * Mode B (short-context real-acceptance ABBA): supply real `prompt = "..."` or `tokens = [...]`
+#         with `iters >= 40` where prompt length matches `context`.
 
 [[scenarios]]
 name = "prefill_short"
@@ -51,17 +56,6 @@ phase = "decode"
 rows = 1
 seqs = 1
 context = 4096
-weight = 3.0
+weight = 3.5
 warmup = 3
 iters = 20
-
-# Uncomment when benchmarking a manifest with a `spec_decode` step program:
-# [[scenarios]]
-# name = "spec_decode_k4"
-# phase = "spec_decode"
-# rows = 4
-# seqs = 1
-# context = 1024
-# weight = 2.0
-# warmup = 3
-# iters = 20

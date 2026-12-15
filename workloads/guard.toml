@@ -1,13 +1,16 @@
 # Guard `kern-edge bench` workload protecting boundary shapes and extreme context lengths.
 # Used during Tier A and Tier B optimization to catch regressions outside `serve.toml`.
 #
-# When specializing for a real edge model, keep `guard.toml` strictly non-speculative
-# (`phase = "prefill"` / `"decode"`, `rows = 1` for decode) so it remains compatible with
-# both Stage 1 (`default`) and Stage 2 (`spec_decode`) profiles:
-#   - Short single-chunk prefill (e.g. 256) guarding launch overhead on short turns.
-#   - Short `M = 1` decode (e.g. 1K) guarding dense/short-context attention paths.
-#   - Long `M = 1` decode (e.g. 128K when supported) + full native `max_context` `M = 1` ceiling
-#     guarding dual-tier VRAM/DRAM KV paging and sparse-indexer tail latency.
+# Keep `guard.toml` strictly non-speculative (`phase = "prefill"` / `"decode"`, `rows = 1` for decode)
+# and ordered by monotonically non-decreasing total KV (`context * seqs`) so it remains compatible
+# with both non-speculative `target` profiles (`default`, `block0`, `uva`, `dma`) and `spec_decode`:
+#   - Short single-chunk prefill (`min(256, max_tokens)`) guarding launch overhead on short turns.
+#   - Short `M = 1` decode (`min(1024, serve_max_context)`) below sparse-attention thresholds.
+#   - Multi-chunk prefill (`min(4096, serve_max_context)`) guarding chunked RAG prefill paths.
+#   - Orthogonal `B > 1` short-context decode (`guard_decode_b{B}_short`, total KV <= `kv_initial_tokens`
+#     for 100% resident experts, decoupled from elastic long-context `B > 1` decode in `serve.toml`).
+#   - Long `M = 1` decode + full `serve_max_context` `M = 1` ceiling guarding elastic VMM & dual-tier KV.
+# Regenerate parametrically from `model.toml` via `python3 scripts/gen.py --write-workloads`.
 
 [[scenarios]]
 name = "guard_prefill_8"

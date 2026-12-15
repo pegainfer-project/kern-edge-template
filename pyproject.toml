@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "kern-edge-template"
 version = "0.1.0"
 description = "Template repository for kern-edge model packages"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
     "ml-dtypes>=0.5",
@@ -15,7 +15,6 @@ dependencies = [
     "pytest>=8.0",
     "jsonschema>=4.19",
     "pyyaml>=6.0",
-    'tomli>=2.0; python_version < "3.11"',
 ]
 
 [tool.uv]
