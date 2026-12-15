@@ -197,9 +197,46 @@ class TestCheckScript(unittest.TestCase):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO_ROOT / rel, dst)
 
+            inc_dir = check_mod.find_include_dir(REPO_ROOT)
+            if inc_dir is None:
+                inc_dir = Path(tmp) / "include"
+                inc_dir.mkdir(parents=True, exist_ok=True)
+                (inc_dir / "kern_edge_cpu_abi.h").write_text(
+                    "#ifndef KERN_EDGE_CPU_ABI_H\n"
+                    "#define KERN_EDGE_CPU_ABI_H\n"
+                    "#include <stddef.h>\n"
+                    "#include <stdint.h>\n"
+                    "#define KERN_EDGE_CPU_ABI_VERSION 1u\n"
+                    "typedef void (*kern_cpu_task_fn_t)(uint32_t, uint32_t, void*);\n"
+                    "typedef struct KernCpuCtx {\n"
+                    "    uint32_t abi_version; uint32_t struct_size; uint32_t num_workers;\n"
+                    "    uint32_t numa_node; uint32_t num_numa_nodes; uint32_t flags;\n"
+                    "    uint64_t step_id; uint64_t watch_value; void* pool_handle;\n"
+                    "    const volatile uint32_t* cancel_flag; uint64_t reserved[2];\n"
+                    "    void (*parallel_for)(void*, uint32_t, kern_cpu_task_fn_t, void*);\n"
+                    "    void (*parallel_steal)(void*, uint32_t, kern_cpu_task_fn_t, void*);\n"
+                    "    void* (*thread_scratch)(void*, uint32_t, size_t*);\n"
+                    "    uint32_t (*worker_numa_node)(void*, uint32_t);\n"
+                    "    void (*parallel_for_numa)(void*, uint32_t, uint32_t, kern_cpu_task_fn_t, void*);\n"
+                    "} KernCpuCtx;\n"
+                    "uint32_t kern_edge_cpu_abi_version(void);\n"
+                    "#endif\n",
+                    encoding="utf-8",
+                )
+            base_cmd = [
+                sys.executable,
+                "-B",
+                str(REPO_ROOT / "scripts" / "check.py"),
+                "--repo-root",
+                str(cand),
+                "--include-dir",
+                str(inc_dir),
+                "--strict-lint",
+            ]
+
             # Clean candidate passes via baseline check.py --repo-root <cand>.
             ok_proc = subprocess.run(
-                [sys.executable, "-B", str(REPO_ROOT / "scripts" / "check.py"), "--repo-root", str(cand), "--strict-lint"],
+                base_cmd,
                 cwd=cand,
                 capture_output=True,
                 text=True,
@@ -212,7 +249,7 @@ class TestCheckScript(unittest.TestCase):
             orig_gen = gen_file.read_text(encoding="utf-8")
             gen_file.write_text("def broken(:\n    pass\n", encoding="utf-8")
             bad_py = subprocess.run(
-                [sys.executable, "-B", str(REPO_ROOT / "scripts" / "check.py"), "--repo-root", str(cand), "--strict-lint"],
+                base_cmd,
                 cwd=cand,
                 capture_output=True,
                 text=True,
@@ -230,14 +267,7 @@ class TestCheckScript(unittest.TestCase):
                     encoding="utf-8",
                 )
                 bad_fmt = subprocess.run(
-                    [
-                        sys.executable,
-                        "-B",
-                        str(REPO_ROOT / "scripts" / "check.py"),
-                        "--repo-root",
-                        str(cand),
-                        "--strict-lint",
-                    ],
+                    base_cmd,
                     cwd=cand,
                     capture_output=True,
                     text=True,

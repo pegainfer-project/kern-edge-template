@@ -18,7 +18,9 @@ jobs:
       - name: Locate or provision ABI v1 header for standalone CI
         run: |
           if [ -f "../kern-edge/include/kern_edge_cpu_abi.h" ]; then
-            echo "KERN_EDGE_CI_INCLUDE=$(cd ../kern-edge/include && pwd)" >> "$GITHUB_ENV"
+            inc_dir="$(cd ../kern-edge/include && pwd)"
+            echo "KERN_EDGE_CI_INCLUDE=$inc_dir" >> "$GITHUB_ENV"
+            echo "KERN_EDGE_INCLUDE=$inc_dir" >> "$GITHUB_ENV"
           else
             mkdir -p /tmp/kern-edge-ci-include
             cat <<'EOF' > /tmp/kern-edge-ci-include/kern_edge_cpu_abi.h
@@ -65,6 +67,7 @@ jobs:
           #endif
           EOF
             echo "KERN_EDGE_CI_INCLUDE=/tmp/kern-edge-ci-include" >> "$GITHUB_ENV"
+            echo "KERN_EDGE_INCLUDE=/tmp/kern-edge-ci-include" >> "$GITHUB_ENV"
           fi
       - name: Static config, syntax, format, clang-tidy, and manifest checks
         run: python3 -B scripts/check.py --strict-lint --include-dir "$KERN_EDGE_CI_INCLUDE"
