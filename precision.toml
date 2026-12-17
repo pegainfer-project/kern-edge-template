@@ -22,7 +22,7 @@ exclude_prefixes = []         # e.g. ["model.visual."] for text-only bringup
 # Startup `derive: true` runtime quantization from source weights (reversible via CLI flags).
 target_dense = "none"         # e.g. none | q8_0 | q8_0_b128 | fp8e4m3
 target_dense_groups = []      # e.g. ["shared", "attention", "lm_head"]
-target_dense_scale_dtype = "f32"
+target_dense_scale_dtype = "f32"  # f32 | bf16 | f16 (bf16/f16 halves block-scale traffic & static VRAM)
 target_dense_block_size = 128
 draft = "none"                # e.g. none | fp8e4m3 | q8_0
 draft_scale_dtype = "f32"

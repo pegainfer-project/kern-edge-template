@@ -39,13 +39,20 @@ with zero external model weights.
 
 1. **Instantiate a new model repository from this template**:
    ```bash
+   # Option A — GitHub template (single clean root commit + remote repo):
    gh repo create <owner>/kern-edge-<model> \
      --template pegainfer-project/kern-edge-template --clone
    cd kern-edge-<model>
+
+   # Option B — Pure local init (no remote yet, zero untracked copy leakage):
+   mkdir -p kern-edge-<model>
+   git -C /path/to/kern-edge-template archive HEAD | tar -x -C kern-edge-<model>
+   cd kern-edge-<model> && git init && git add -A
+   git commit -m "chore: initialize kern-edge-<model> from kern-edge-template"
    ```
    *(Or click **Use this template** on GitHub and `git clone`.)*
 
-2. **Bootstrap `.venv` once**:
+2. **Bootstrap `.venv` once** *(optional — `kern-edge-bringup` runs this automatically in Phase 0 if `.venv` is absent)*:
    ```bash
    uv sync --python 3.12
    ```
@@ -57,12 +64,14 @@ with zero external model weights.
    `~/.gemini/config/skills`).
 
 4. **Drive bring-up, then optimization inside `kern-edge-<model>`**:
-   - **Bring-up (`kern-edge-bringup`)**: point the agent to your local Hugging
-     Face checkpoint directory, architecture reference, and target GPU/RAM
-     budget. It calibrates `machine.toml`, locks `[geometry]` and `precision.toml`,
-     generates monotonic `workloads/{serve,guard}.toml`, implements and verifies
-     dual-target kernels through L0–L1 + Three-Layer Verification, freezes the
-     SHA-256 logits anchor, and writes a 4-engine baseline roofline.
+   - **Bring-up (`kern-edge-bringup`)**: you do **not** need to hand-edit
+     `machine.toml`, `model.toml`, `precision.toml`, `kernels.toml`, or
+     `workloads/`. Point the agent to your local Hugging Face checkpoint
+     directory, architecture reference, and target GPU/RAM budget; it
+     calibrates `machine.toml`, probes `.safetensors`, rewrites all starter
+     specs/workloads/kernels/README, verifies through L0–L1 + Three-Layer
+     Verification, freezes the SHA-256 logits anchor, and writes a 4-engine
+     baseline roofline.
    - **Optimize (`system-roofline` + `kern-edge-optimize`)**: start an
      interactive or overnight Two-Tier optimization campaign (Tier A macro
      offload/precision topology first, then Tier B micro GPU/CPU kernels) gated

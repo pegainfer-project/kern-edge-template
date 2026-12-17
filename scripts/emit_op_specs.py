@@ -149,7 +149,12 @@ def eval_scenario_totals(
     seqs: int,
     chunks: int = 1,
 ) -> dict[str, dict[str, Any]]:
-    """Exact per-scenario integer totals across all layers and chunks for one step."""
+    """Exact per-scenario integer totals across all layers and chunks for one step.
+
+    When adapting to a real model, scale per-sequence states (recurrent/SSM state, KV reads)
+    by `seqs` (`sum_context = context * seqs`) for `B > 1` scenarios, and price offloaded
+    weight/KV traffic using live per-scenario `vmm_expert_mib` / `vmm_kv_mib` / `offload_frac_q16`.
+    """
     eff_chunks = max(1, int(chunks))
     tokens = rows * seqs
     elem_b = 4
