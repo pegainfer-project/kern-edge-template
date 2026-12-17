@@ -29,6 +29,32 @@ class TestCheckScript(unittest.TestCase):
         check_mod.validate_example_config(errors)
         self.assertEqual(errors, [])
 
+    def test_example_config_accepts_preserve_expert_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "kern-edge.toml.example").write_text(
+                "gpu = 0\n"
+                "preserve_expert_cache = false\n"
+                "[defaults]\n"
+                "preserve_expert_cache = false\n"
+                "[targets.default]\n"
+                'manifest = "artifacts/manifests/sm_89-avx512/default.json"\n'
+                "preserve_expert_cache = true\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            check_mod.validate_example_config(errors, root=root)
+            self.assertEqual(errors, [])
+
+            # Non-boolean `preserve_expert_cache` must fail closed.
+            (root / "kern-edge.toml.example").write_text(
+                'gpu = 0\npreserve_expert_cache = "true"\n',
+                encoding="utf-8",
+            )
+            bad_errors: list[str] = []
+            check_mod.validate_example_config(bad_errors, root=root)
+            self.assertTrue(any("preserve_expert_cache" in e and "boolean" in e for e in bad_errors), msg=bad_errors)
+
     def test_workload_accepts_list_tokens_prompt_and_synthetic_spec(self) -> None:
         doc = {
             "scenarios": [

@@ -60,6 +60,7 @@ ALLOWED_CONFIG_TOP_KEYS = {
     "kernels_dir",
     "kernels",
     "ram_budget",
+    "preserve_expert_cache",
     "defaults",
     "targets",
 }
@@ -81,6 +82,7 @@ ALLOWED_TARGET_KEYS = {
     "workload",
     "nvme_dir",
     "ram_budget",
+    "preserve_expert_cache",
 }
 
 VALID_PHASES = frozenset({"prefill", "decode", "spec_decode"})
@@ -616,11 +618,15 @@ def validate_example_config(errors: list[str], *, root: Path | None = None) -> N
     unknown_top = set(doc.keys()) - ALLOWED_CONFIG_TOP_KEYS
     if unknown_top:
         errors.append(f"kern-edge.toml.example has unknown top-level key(s): {sorted(unknown_top)}")
+    if "preserve_expert_cache" in doc and not isinstance(doc["preserve_expert_cache"], bool):
+        errors.append("kern-edge.toml.example `preserve_expert_cache` must be a boolean")
     defaults = doc.get("defaults")
     if isinstance(defaults, dict):
         unknown_def = set(defaults.keys()) - ALLOWED_TARGET_KEYS
         if unknown_def:
             errors.append(f"kern-edge.toml.example [defaults] has unknown key(s): {sorted(unknown_def)}")
+        if "preserve_expert_cache" in defaults and not isinstance(defaults["preserve_expert_cache"], bool):
+            errors.append("kern-edge.toml.example [defaults].preserve_expert_cache must be a boolean")
     targets = doc.get("targets", {})
     if isinstance(targets, dict):
         for tname, tcfg in targets.items():
@@ -630,6 +636,8 @@ def validate_example_config(errors: list[str], *, root: Path | None = None) -> N
             unknown_t = set(tcfg.keys()) - ALLOWED_TARGET_KEYS
             if unknown_t:
                 errors.append(f"kern-edge.toml.example [targets.{tname}] has unknown key(s): {sorted(unknown_t)}")
+            if "preserve_expert_cache" in tcfg and not isinstance(tcfg["preserve_expert_cache"], bool):
+                errors.append(f"kern-edge.toml.example [targets.{tname}].preserve_expert_cache must be a boolean")
 
 
 def _expected_pin(spec: dict[str, Any], key: str) -> str:

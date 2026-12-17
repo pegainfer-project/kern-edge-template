@@ -6,6 +6,7 @@ machine = "machine.toml"
 nvme_dir = "/path/to/nvme/kern-edge-spill"
 # default_target = "default"
 # ram_budget = "64G"
+# preserve_expert_cache = false  # Keep false unless real-text serve A/B proves >VRAM-KV ceiling win
 
 [targets.default]
 manifest = "artifacts/manifests/<gpu_arch>-<cpu_isa>/default.json"

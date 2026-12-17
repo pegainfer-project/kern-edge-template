@@ -1232,6 +1232,7 @@ def _render_kern_edge_toml(doc: dict[str, Any]) -> str:
         "kernels_dir",
         "kernels",
         "ram_budget",
+        "preserve_expert_cache",
     )
     top_scalars = {k: v for k, v in doc.items() if k not in {"defaults", "targets"}}
     emitted: set[str] = set()
@@ -1260,6 +1261,7 @@ def _render_kern_edge_toml(doc: dict[str, Any]) -> str:
         "workload",
         "nvme_dir",
         "ram_budget",
+        "preserve_expert_cache",
     )
 
     def _emit_table(header: str, tbl: dict[str, Any]) -> None:
